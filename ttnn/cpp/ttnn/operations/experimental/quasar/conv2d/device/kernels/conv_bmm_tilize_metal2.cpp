@@ -93,21 +93,22 @@ void tilize_in(
 }  // tilize_in()
 
 template <uint32_t in_cb_id, uint32_t in_block_w, uint32_t out_cb_id>
-inline void tilize_single_block(DataflowBuffer in_cb) {
+inline void tilize_single_block(DataflowBuffer& in_cb) {
     in_cb.wait_front(in_block_w);
     fast_tilize_block(in_cb_id, in_block_w, out_cb_id);
     in_cb.pop_front(in_block_w);
 }
 
-template <uint32_t in_cb_id, uint32_t window_reuse_offset>
-inline uint32_t update_in_cb(uint32_t in_cb_addr) {
-    UNPACK((get_local_cb_interface(in_cb_id).fifo_rd_ptr = in_cb_addr));
+template <uint32_t window_reuse_offset>
+inline uint32_t update_in_cb(DataflowBuffer& in_cb, uint32_t in_cb_addr) {
+    UNPACK((in_cb.evil_set_read_ptr(in_cb_addr)));
     return in_cb_addr + window_reuse_offset;
 }
 
 template <uint32_t in_cb_id, uint32_t in_block_w, uint32_t out_cb_id, uint32_t tilized_cb_row_offset>
-inline void tilize_single_block_with_out_cb_update(DataflowBuffer in_cb, uint32_t& out_cb_addr) {
-    PACK((get_local_cb_interface(out_cb_id).fifo_wr_ptr = out_cb_addr));
+inline void tilize_single_block_with_out_cb_update(
+    DataflowBuffer& in_cb, DataflowBuffer& out_cb, uint32_t& out_cb_addr) {
+    PACK((out_cb.evil_set_write_ptr(out_cb_addr)));
     PACK((out_cb_addr += tilized_cb_row_offset));
     tilize_single_block<in_cb_id, in_block_w, out_cb_id>(in_cb);
 }
@@ -125,9 +126,9 @@ template <
     uint32_t tilized_cb_second_reader_offset,
     uint32_t image_width_in_tiles>
 inline void tilize_in_reuse_split_reader(
-    DataflowBuffer in1_cb,
-    DataflowBuffer in2_cb,
-    DataflowBuffer out_cb,
+    DataflowBuffer& in1_cb,
+    DataflowBuffer& in2_cb,
+    DataflowBuffer& out_cb,
     uint32_t act_cb_start_address,
     uint32_t act_cb_second_reader_start_address) {
     out_cb.reserve_back(out_cb_tiles);
@@ -137,7 +138,7 @@ inline void tilize_in_reuse_split_reader(
     uint32_t in2_cb_addr = act_cb_second_reader_start_address;
 
     uint32_t out_cb_addr, out_cb_addr_second_reader, out_cb_addr_init;
-    PACK((out_cb_addr_init = get_local_cb_interface(out_cb_id).fifo_wr_ptr));
+    PACK((out_cb_addr_init = out_cb.get_write_ptr()));
     PACK((out_cb_addr = out_cb_addr_init));
     PACK((out_cb_addr_second_reader = out_cb_addr_init + tilized_cb_second_reader_offset));
 
@@ -149,47 +150,47 @@ inline void tilize_in_reuse_split_reader(
     constexpr uint32_t max_leftover = leftover_in1 > leftover_in2 ? leftover_in1 : leftover_in2;
 
     for (uint32_t image_row = 0; image_row < min_num_image_rows; ++image_row) {
-        in1_cb_addr = update_in_cb<in1_cb_id, window_reuse_offset>(in1_cb_addr);
-        in2_cb_addr = update_in_cb<in2_cb_id, window_reuse_offset>(in2_cb_addr);
+        in1_cb_addr = update_in_cb<window_reuse_offset>(in1_cb, in1_cb_addr);
+        in2_cb_addr = update_in_cb<window_reuse_offset>(in2_cb, in2_cb_addr);
         for (uint32_t image_col = 0; image_col < image_width_in_tiles; ++image_col) {
             tilize_single_block_with_out_cb_update<in1_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in1_cb, out_cb_addr);
+                in1_cb, out_cb, out_cb_addr);
             tilize_single_block_with_out_cb_update<in2_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in2_cb, out_cb_addr_second_reader);
+                in2_cb, out_cb, out_cb_addr_second_reader);
         }
     }
 
-    in1_cb_addr = update_in_cb<in1_cb_id, window_reuse_offset>(in1_cb_addr);
-    in2_cb_addr = update_in_cb<in2_cb_id, window_reuse_offset>(in2_cb_addr);
+    in1_cb_addr = update_in_cb<window_reuse_offset>(in1_cb, in1_cb_addr);
+    in2_cb_addr = update_in_cb<window_reuse_offset>(in2_cb, in2_cb_addr);
     for (uint32_t image_col = 0; image_col < max_leftover; ++image_col) {
         if (image_col < leftover_in1) {
             tilize_single_block_with_out_cb_update<in1_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in1_cb, out_cb_addr);
+                in1_cb, out_cb, out_cb_addr);
 
             if (image_col == image_width_in_tiles - 1) {
-                in1_cb_addr = update_in_cb<in1_cb_id, window_reuse_offset>(in1_cb_addr);
+                in1_cb_addr = update_in_cb<window_reuse_offset>(in1_cb, in1_cb_addr);
             }
         }
 
         if (image_col < leftover_in2) {
             tilize_single_block_with_out_cb_update<in2_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in2_cb, out_cb_addr_second_reader);
+                in2_cb, out_cb, out_cb_addr_second_reader);
 
             if (image_col == image_width_in_tiles - 1) {
-                in2_cb_addr = update_in_cb<in2_cb_id, window_reuse_offset>(in2_cb_addr);
+                in2_cb_addr = update_in_cb<window_reuse_offset>(in2_cb, in2_cb_addr);
             }
         }
     }
 
-    PACK((get_local_cb_interface(out_cb_id).fifo_wr_ptr = out_cb_addr_init));
+    PACK((out_cb.evil_set_write_ptr(out_cb_addr_init)));
     out_cb.push_back(out_cb_tiles);
     fast_tilize_uninit(in2_cb_id, out_cb_id, in_block_w);
 }
 
 template <uint32_t out_subblock_w, uint32_t out_block_w>
 inline void reblock_and_untilize(
-    DataflowBuffer interm_cb,
-    DataflowBuffer out_cb,
+    DataflowBuffer& interm_cb,
+    DataflowBuffer& out_cb,
     uint32_t num_out_subblocks_in_col,
     uint32_t out_subblock_num_tiles,
     uint32_t out_subblock_h) {
@@ -289,21 +290,6 @@ void kernel_main() {
         (split_reader && !split_reader_cb_shared) ? reader_num_h_subblocks / 2 : 0;
     constexpr uint32_t in0_num_subblocks_read = reader_num_h_subblocks - in0_num_subblocks_read_last;
 
-    [[maybe_unused]] uint32_t act_cb_start_address =
-        activation_reuse ? get_local_cb_interface(in0_cb_id).fifo_rd_ptr : 0;
-    [[maybe_unused]] const uint32_t out_cb_tiles =
-        activation_reuse ? in0_block_w * (in0_num_subblocks_read + in0_num_subblocks_read_last) : 0;
-    [[maybe_unused]] const uint32_t tilized_cb_start_address =
-        activation_reuse ? get_local_cb_interface(tilized_in0_cb_id).fifo_wr_ptr : 0;
-#ifdef SPLIT_READER
-    [[maybe_unused]] const uint32_t act_cb_second_reader_start_address =
-        activation_reuse ? get_local_cb_interface(in0_cb_second_reader_id).fifo_rd_ptr : 0;
-#endif
-
-#ifdef CHECK_SKIP_COMPUTE
-    bool skip_compute = (bool)get_arg(args::skip_compute);
-#endif
-
     DataflowBuffer cb_in0(in0_cb_id);
 #ifdef SPLIT_READER
     DataflowBuffer cb_in0_second_reader(in0_cb_second_reader_id);
@@ -319,12 +305,25 @@ void kernel_main() {
 #endif
     DataflowBuffer cb_untilize_mode_out(untilize_mode_out_cb_id);
 
+    [[maybe_unused]] uint32_t act_cb_start_address = activation_reuse ? cb_in0.get_read_ptr() : 0;
+    [[maybe_unused]] const uint32_t out_cb_tiles =
+        activation_reuse ? in0_block_w * (in0_num_subblocks_read + in0_num_subblocks_read_last) : 0;
+    [[maybe_unused]] const uint32_t tilized_cb_start_address = activation_reuse ? cb_tilized_in0.get_write_ptr() : 0;
+#ifdef SPLIT_READER
+    [[maybe_unused]] const uint32_t act_cb_second_reader_start_address =
+        activation_reuse ? cb_in0_second_reader.get_read_ptr() : 0;
+#endif
+
+#ifdef CHECK_SKIP_COMPUTE
+    bool skip_compute = (bool)get_arg(args::skip_compute);
+#endif
+
     mm_block_init(mm_in0_cb_id, in1_cb_id, out_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION
 #endif
-    UNPACK(uint32_t partials_cb_read_ptr = get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr;)
-    PACK(uint32_t partials_cb_write_ptr = get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr;)
+    UNPACK(uint32_t partials_cb_read_ptr = cb_matmul_partials.get_read_ptr();)
+    PACK(uint32_t partials_cb_write_ptr = cb_matmul_partials.get_write_ptr();)
     for (uint32_t in1_block_w_i = 0; in1_block_w_i < in1_num_blocks_w; ++in1_block_w_i) {
         for (uint32_t in0_block_h_i = 0; in0_block_h_i < in0_num_blocks_h; ++in0_block_h_i) {
             DPRINT("CMP blk {} {}\n", in1_block_w_i, in0_block_h_i);  // DEBUG: conv2d layer3 hang
@@ -334,8 +333,8 @@ void kernel_main() {
                 PACK((llk_pack_relu_config(ReluConfig::none())));
             }
             if constexpr (partials_cb_uses_output) {
-                UNPACK(partials_cb_read_ptr = get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr;)
-                PACK(partials_cb_write_ptr = get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr;)
+                UNPACK(partials_cb_read_ptr = cb_matmul_partials.get_read_ptr();)
+                PACK(partials_cb_write_ptr = cb_matmul_partials.get_write_ptr();)
             }
             uint32_t curr_matmul_out_cb = matmul_partials_cb;
             for (uint32_t in0_block_w_i = 0; in0_block_w_i < in0_num_blocks_w; ++in0_block_w_i) {
@@ -410,7 +409,7 @@ void kernel_main() {
                             tilize_in<in0_block_w, in0_cb_second_reader_id, tilized_in0_cb_id, false, true>(
                                 in0_num_subblocks_read_last);
                         } else {
-                            PACK((get_local_cb_interface(tilized_in0_cb_id).fifo_wr_ptr = tilized_cb_start_address));
+                            PACK((cb_tilized_in0.evil_set_write_ptr(tilized_cb_start_address)));
                             tilize_in_reuse_split_reader<
                                 in0_cb_id,
                                 in0_cb_second_reader_id,
@@ -555,8 +554,8 @@ void kernel_main() {
                 }
                 if (curr_matmul_out_cb == matmul_partials_cb) {
                     if constexpr (!partials_cb_uses_output) {
-                        UNPACK(get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr = partials_cb_read_ptr;)
-                        PACK(get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr = partials_cb_write_ptr;)
+                        UNPACK(cb_matmul_partials.evil_set_read_ptr(partials_cb_read_ptr);)
+                        PACK(cb_matmul_partials.evil_set_write_ptr(partials_cb_write_ptr);)
                     }
                 }
                 if constexpr (packer_l1_acc) {
@@ -565,8 +564,8 @@ void kernel_main() {
                             cb_matmul_partials.wait_front(out_block_num_tiles);
                             cb_matmul_partials.pop_front(out_block_num_tiles);
                             if constexpr (spill) {
-                                UNPACK(get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr = partials_cb_read_ptr);
-                                PACK(get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr = partials_cb_write_ptr);
+                                UNPACK(cb_matmul_partials.evil_set_read_ptr(partials_cb_read_ptr));
+                                PACK(cb_matmul_partials.evil_set_write_ptr(partials_cb_write_ptr));
                             }
                         }
                         enable_reload = false;
@@ -575,8 +574,8 @@ void kernel_main() {
                             cb_matmul_partials.wait_front(out_block_num_tiles);
                             cb_matmul_partials.pop_front(out_block_num_tiles);
                             if constexpr (spill) {
-                                UNPACK(get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr = partials_cb_read_ptr);
-                                PACK(get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr = partials_cb_write_ptr);
+                                UNPACK(cb_matmul_partials.evil_set_read_ptr(partials_cb_read_ptr));
+                                PACK(cb_matmul_partials.evil_set_write_ptr(partials_cb_write_ptr));
                             }
                         }
                         if (in0_block_w_i == in0_num_blocks_w - 2) {
@@ -589,15 +588,15 @@ void kernel_main() {
 
                         if constexpr (fuse_bias) {
                             if (!last_inner_dim_block) {
-                                UNPACK(get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr = partials_cb_read_ptr);
-                                PACK(get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr = partials_cb_write_ptr);
+                                UNPACK(cb_matmul_partials.evil_set_read_ptr(partials_cb_read_ptr));
+                                PACK(cb_matmul_partials.evil_set_write_ptr(partials_cb_write_ptr));
                             }
                         } else {
                             if (!last_inner_dim_block) {
-                                UNPACK(get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr = partials_cb_read_ptr);
+                                UNPACK(cb_matmul_partials.evil_set_read_ptr(partials_cb_read_ptr));
                             }
                             if (in0_block_w_i < in0_num_blocks_w - 2) {
-                                PACK(get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr = partials_cb_write_ptr);
+                                PACK(cb_matmul_partials.evil_set_write_ptr(partials_cb_write_ptr));
                             }
                         }
                     }
@@ -608,7 +607,7 @@ void kernel_main() {
                 RB_CMP(5, in1_block_w_i, in0_block_h_i, in0_block_w_i);  // DEBUG: inner-block matmul done, popped
             }  // for in0_num_blocks_w
             if constexpr (matmul_partials_cb == mm_out_cb_id && partials_cb_uses_output) {
-                UNPACK(get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr = partials_cb_read_ptr);
+                UNPACK(cb_matmul_partials.evil_set_read_ptr(partials_cb_read_ptr));
             }
 #ifdef CHECK_SKIP_COMPUTE
             if (skip_compute) {
@@ -665,8 +664,8 @@ void kernel_main() {
                     }  // for in1_num_subblocks
                 }  // in0_num_subblocks
                 if constexpr (untilize_out) {
-                    UNPACK(get_local_cb_interface(matmul_partials_cb).fifo_rd_ptr = partials_cb_read_ptr);
-                    PACK(get_local_cb_interface(matmul_partials_cb).fifo_wr_ptr = partials_cb_write_ptr);
+                    UNPACK(cb_matmul_partials.evil_set_read_ptr(partials_cb_read_ptr));
+                    PACK(cb_matmul_partials.evil_set_write_ptr(partials_cb_write_ptr));
                 }
             }
 #endif  // FUSE_BIAS
