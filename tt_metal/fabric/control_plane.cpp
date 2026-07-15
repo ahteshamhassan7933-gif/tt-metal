@@ -521,6 +521,64 @@ void ControlPlane::init_control_plane(
     this->initialize_distributed_contexts();
     this->generate_intermesh_connectivity();
 
+    // Export the resolved inter-mesh port assignment (the port-determination output) to generated/fabric,
+    // the same place as the ASIC mapping golden. Records per exit channel: routing direction + channel +
+    // peer (mesh/chip/channel). Fully sorted so the file is deterministic and host-independent; debug-logged
+    // and used by the inter-mesh golden test.
+    {
+        auto dir_to_str = [](RoutingDirection d) -> const char* {
+            switch (d) {
+                case RoutingDirection::N: return "N";
+                case RoutingDirection::E: return "E";
+                case RoutingDirection::S: return "S";
+                case RoutingDirection::W: return "W";
+                case RoutingDirection::Z: return "Z";
+                case RoutingDirection::C: return "C";
+                default: return "NONE";
+            }
+        };
+        std::map<std::string, std::vector<std::string>> intermesh_port_assignment;
+        for (const auto& [my_fn, chan_map] : this->intermesh_chan_to_peer_) {
+            std::vector<chan_id_t> chans;
+            chans.reserve(chan_map.size());
+            for (const auto& [c, _peer] : chan_map) {
+                chans.push_back(c);
+            }
+            std::sort(chans.begin(), chans.end());
+            for (auto c : chans) {
+                const auto& [peer_fn, peer_chan] = chan_map.at(c);
+                RoutingDirection dir = RoutingDirection::NONE;
+                if (auto dit = this->exit_node_directions_.find(my_fn); dit != this->exit_node_directions_.end()) {
+                    if (auto cit = dit->second.find(c); cit != dit->second.end()) {
+                        dir = cit->second;
+                    }
+                }
+                intermesh_port_assignment[fmt::format("M{}->M{}", *my_fn.mesh_id, *peer_fn.mesh_id)].push_back(
+                    fmt::format(
+                        "D{}ch{}({})>M{}D{}ch{}",
+                        my_fn.chip_id,
+                        c,
+                        dir_to_str(dir),
+                        *peer_fn.mesh_id,
+                        peer_fn.chip_id,
+                        peer_chan));
+            }
+        }
+        for (auto& [_boundary, entries] : intermesh_port_assignment) {
+            std::sort(entries.begin(), entries.end());
+        }
+        std::filesystem::path intermesh_mapping_file = std::filesystem::path(rtoptions.get_root_dir()) / "generated" /
+                                                       "fabric" /
+                                                       ("intermesh_port_assignment_rank_" + std::to_string(rank + 1) +
+                                                        "_of_" + std::to_string(world_size) + ".yaml");
+        try {
+            tt::tt_fabric::serialize_intermesh_port_assignment_to_file(
+                intermesh_port_assignment, intermesh_mapping_file);
+        } catch (const std::exception& e) {
+            log_warning(tt::LogFabric, "Failed to export inter-mesh port assignment: {}", e.what());
+        }
+    }
+
     // Printing, only enabled with log_debug
     this->mesh_graph_->print_connectivity();
 }
@@ -2976,7 +3034,21 @@ std::vector<PortDescriptor> ControlPlane::propose_port_descriptors_for_exit_node
         tt::tt_metal::distributed::multihost::Rank{static_cast<int>(neighbor_host_rank)});
     const auto neighbor_mesh_id = neighbor_binding.first;
 
-    const auto& exit_nodes = physical_system_descriptor_->get_connecting_exit_nodes(my_host, neighbor_host);
+    // Copy + stably sort the exit-node cables by a logical key (src chip, then src/dst channel) so the
+    // greedy NESW/Z port assignment below is independent of get_connecting_exit_nodes()'s discovery order
+    // (which comes from a hostname-keyed unordered_map and therefore varies by physical host).
+    auto exit_nodes = physical_system_descriptor_->get_connecting_exit_nodes(my_host, neighbor_host);
+    std::sort(exit_nodes.begin(), exit_nodes.end(), [this](const auto& a, const auto& b) {
+        auto ca = this->get_fabric_node_id_from_asic_id(*a.src_exit_node).chip_id;
+        auto cb = this->get_fabric_node_id_from_asic_id(*b.src_exit_node).chip_id;
+        if (ca != cb) {
+            return ca < cb;
+        }
+        if (a.eth_conn.src_chan != b.eth_conn.src_chan) {
+            return a.eth_conn.src_chan < b.eth_conn.src_chan;
+        }
+        return a.eth_conn.dst_chan < b.eth_conn.dst_chan;
+    });
     const auto& mesh_edge_ports_to_chip_id = this->mesh_graph_->get_mesh_edge_ports_to_chip_id();
 
     bool should_assign_z = this->mesh_graph_->should_assign_z_direction(my_mesh_id, neighbor_mesh_id);
@@ -3110,17 +3182,28 @@ PortDescriptorTable ControlPlane::generate_port_descriptors_for_exit_nodes() {
     std::unordered_set<port_id_t> assigned_port_ids;
     port_descriptors[my_mesh_id] = {};
 
+    // Iterate neighbors in a stable (neighbor mesh_id, hostname) order rather than get_host_neighbors()'s
+    // hostname-keyed unordered_map order. The greedy assignment consumes each chip's scarce NESW ports
+    // first-come across neighbors (assigned_port_ids accumulates), so a host-dependent neighbor order makes
+    // which boundary falls back to Z -- and thus which boundary strands -- depend on the physical host.
+    std::vector<std::pair<MeshId, std::string>> sorted_neighbors;
     for (const auto& neighbor_host : physical_system_descriptor_->get_host_neighbors(my_host)) {
         auto neighbor_host_rank = physical_system_descriptor_->get_rank_for_hostname(neighbor_host);
-        // Skip if neighbor host is not in our global logical bindings
-        if (!this->global_logical_bindings_.contains(
-                tt::tt_metal::distributed::multihost::Rank{static_cast<int>(neighbor_host_rank)})) {
+        auto neighbor_rank = tt::tt_metal::distributed::multihost::Rank{static_cast<int>(neighbor_host_rank)};
+        // Skip if neighbor host is not in our global logical bindings.
+        if (!this->global_logical_bindings_.contains(neighbor_rank)) {
             continue;
         }
-        auto neighbor_mesh_id =
-            this->global_logical_bindings_
-                .at(tt::tt_metal::distributed::multihost::Rank{static_cast<int>(neighbor_host_rank)})
-                .first;
+        sorted_neighbors.emplace_back(this->global_logical_bindings_.at(neighbor_rank).first, neighbor_host);
+    }
+    std::sort(sorted_neighbors.begin(), sorted_neighbors.end(), [](const auto& a, const auto& b) {
+        if (*a.first != *b.first) {
+            return *a.first < *b.first;
+        }
+        return a.second < b.second;
+    });
+
+    for (const auto& [neighbor_mesh_id, neighbor_host] : sorted_neighbors) {
         bool connection_requested = check_connection_requested(
             my_mesh_id, neighbor_mesh_id, requested_intermesh_connections, requested_intermesh_ports);
         if (!connection_requested) {
@@ -3352,6 +3435,9 @@ AnnotatedIntermeshConnections ControlPlane::pair_logical_intermesh_ports(const P
     const bool strict_intermesh_port_binding = !requested_intermesh_ports.empty();
     validate_requested_intermesh_connections(requested_intermesh_connections, port_descriptors);
 
+    // Set TT_INTERMESH_DEBUG=1 to trace, per boundary and pass, why cables were reserved/filled/dropped.
+    const bool intermesh_debug = std::getenv("TT_INTERMESH_DEBUG") != nullptr;
+
     // Per-pair state, persisted across all (src_mesh, dest_mesh) iterations.
     std::set<std::pair<uint32_t, uint32_t>> processed_neighbor_pair_keys;  // skip when reverse (dst, src) is done
     std::unordered_map<uint32_t, std::unordered_set<port_id_t, hash_pair>>
@@ -3415,11 +3501,28 @@ AnnotatedIntermeshConnections ControlPlane::pair_logical_intermesh_ports(const P
         return to_port;
     };
 
+    // Process (src_mesh, dst_mesh) boundaries in a deterministic, host-independent order. port_descriptors is
+    // an unordered_map whose iteration order depends on host-dependent insertion order, and the greedy
+    // shared-port allocation below is order-sensitive -- iterating unsorted made which boundary strands
+    // depend on the physical host.
+    std::vector<std::pair<MeshId, MeshId>> ordered_pairs;
     for (const auto& [src_mesh, dest_mesh_to_proposals] : port_descriptors) {
-        for (const auto& [dst_mesh, src_side_proposals] : dest_mesh_to_proposals) {
+        for (const auto& [dst_mesh, _proposals] : dest_mesh_to_proposals) {
+            ordered_pairs.emplace_back(src_mesh, dst_mesh);
+        }
+    }
+    std::sort(ordered_pairs.begin(), ordered_pairs.end(), [](const auto& a, const auto& b) {
+        if (*a.first != *b.first) {
+            return *a.first < *b.first;
+        }
+        return *a.second < *b.second;
+    });
+    for (const auto& [src_mesh, dst_mesh] : ordered_pairs) {
+        {
             if (processed_neighbor_pair_keys.contains({*dst_mesh, *src_mesh})) {
                 continue;  // Reverse pair already processed.
             }
+            const auto& src_side_proposals = port_descriptors.at(src_mesh).at(dst_mesh);
 
             // Quotas: strict mode per src exit node; relaxed mode total inter-mesh channel count.
             std::unordered_map<FabricNodeId, uint32_t> requested_ports_for_src_node;
@@ -3441,6 +3544,7 @@ AnnotatedIntermeshConnections ControlPlane::pair_logical_intermesh_ports(const P
             for (const auto& dst_proposal : port_descriptors.at(dst_mesh).at(src_mesh)) {
                 dst_port_id_by_cable_hash.emplace(dst_proposal.connection_hash, dst_proposal.port_id);
             }
+            std::size_t dbg_hash_match = 0;  // diagnostics for TT_INTERMESH_DEBUG
 
             for (const auto& src_proposal : src_side_proposals) {
                 FabricNodeId src_exit_node(src_mesh, chip_id_for_port(*src_mesh, src_proposal.port_id));
@@ -3456,11 +3560,21 @@ AnnotatedIntermeshConnections ControlPlane::pair_logical_intermesh_ports(const P
                 if (dst_match == dst_port_id_by_cable_hash.end()) {
                     continue;  // No matching cable on the destination host for this hash.
                 }
+                dbg_hash_match++;
 
                 port_id_t src_port_id = src_proposal.port_id;
                 port_id_t dst_port_id = dst_match->second;
                 const bool src_is_z = (src_port_id.first == RoutingDirection::Z);
                 const bool dst_is_z = (dst_port_id.first == RoutingDirection::Z);
+
+                // Bi-directional entries share connection_hash (PSD cable key) for downstream mapping.
+                auto append_annotated_pair =
+                    [&](uint32_t from_mesh, port_id_t from_port, uint32_t to_mesh, port_id_t to_port) {
+                        annotated_intermesh.emplace_back(
+                            std::pair<uint32_t, port_id_t>{from_mesh, from_port},
+                            std::pair<uint32_t, port_id_t>{to_mesh, to_port},
+                            src_proposal.connection_hash);
+                    };
 
                 // Reconcile Z vs NESW: demote Z to NESW when allowed; else promote NESW to Z; else drop.
                 if (src_is_z != dst_is_z) {
@@ -3517,18 +3631,22 @@ AnnotatedIntermeshConnections ControlPlane::pair_logical_intermesh_ports(const P
                 record_z_port_commit(*src_mesh, src_port_id, *dst_mesh);
                 record_z_port_commit(*dst_mesh, dst_port_id, *src_mesh);
 
-                // Bi-directional entries share connection_hash (PSD cable key) for downstream mapping.
-                auto append_annotated_pair =
-                    [&](uint32_t from_mesh, port_id_t from_port, uint32_t to_mesh, port_id_t to_port) {
-                        annotated_intermesh.emplace_back(
-                            std::pair<uint32_t, port_id_t>{from_mesh, from_port},
-                            std::pair<uint32_t, port_id_t>{to_mesh, to_port},
-                            src_proposal.connection_hash);
-                    };
                 append_annotated_pair(*src_mesh, src_port_id, *dst_mesh, dst_port_id);
                 append_annotated_pair(*dst_mesh, dst_port_id, *src_mesh, src_port_id);
                 assigned_cable_count++;
                 assigned_ports_for_src_node[src_exit_node]++;
+            }
+            if (intermesh_debug) {
+                log_warning(
+                    tt::LogFabric,
+                    "[intermesh-dbg] M{}->M{}: src_props={} dst_props={} hash_match={} assigned={} requested={}",
+                    *src_mesh,
+                    *dst_mesh,
+                    src_side_proposals.size(),
+                    port_descriptors.at(dst_mesh).at(src_mesh).size(),
+                    dbg_hash_match,
+                    assigned_cable_count,
+                    strict_intermesh_port_binding ? 0 : requested_cable_count);
             }
             processed_neighbor_pair_keys.insert({*src_mesh, *dst_mesh});
         }

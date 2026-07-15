@@ -460,4 +460,33 @@ std::optional<PhysicalGroupingDescriptor> try_find_and_load_physical_grouping_de
     }
 }
 
+void serialize_intermesh_port_assignment_to_file(
+    const std::map<std::string, std::vector<std::string>>& port_assignment,
+    const std::filesystem::path& output_file_path) {
+    std::filesystem::create_directories(output_file_path.parent_path());
+
+    std::ofstream out_file(output_file_path);
+    if (!out_file.is_open()) {
+        TT_THROW("Failed to open output file: {}", output_file_path.string());
+    }
+    // The caller pre-sorts both the boundary keys (std::map) and each entry list, so the file is
+    // deterministic and independent of the physical host.
+    YAML::Emitter emitter;
+    emitter << YAML::BeginMap;
+    emitter << YAML::Key << "intermesh_port_assignment" << YAML::Value << YAML::BeginMap;
+    for (const auto& [boundary, entries] : port_assignment) {
+        emitter << YAML::Key << boundary << YAML::Value << YAML::Flow << YAML::BeginSeq;
+        for (const auto& entry : entries) {
+            emitter << entry;
+        }
+        emitter << YAML::EndSeq;
+    }
+    emitter << YAML::EndMap;
+    emitter << YAML::EndMap;
+    out_file << emitter.c_str();
+    out_file.close();
+
+    log_debug(tt::LogFabric, "Serialized inter-mesh port assignment to file: {}", output_file_path.string());
+}
+
 }  // namespace tt::tt_fabric

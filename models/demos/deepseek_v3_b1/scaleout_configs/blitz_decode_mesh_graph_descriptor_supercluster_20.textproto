@@ -115,11 +115,13 @@ graph_descriptors {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 3 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 4 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 4 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 5 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 5 } }
@@ -231,11 +233,13 @@ graph_descriptors {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 26 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 27 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 27 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 28 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 28 } }
@@ -267,11 +271,13 @@ graph_descriptors {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 33 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 34 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 34 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 35 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 35 } }
@@ -327,11 +333,13 @@ graph_descriptors {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 45 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 46 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 46 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 47 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 47 } }
@@ -383,16 +391,19 @@ graph_descriptors {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 56 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 57 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 57 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 58 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 58 } }
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 59 } }
     channels { count: 8 policy: RELAXED }
+    assign_z_direction: true
   }
   connections {
     nodes { mesh { mesh_descriptor: "M0" mesh_id: 59 } }

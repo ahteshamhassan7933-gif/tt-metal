@@ -13,6 +13,7 @@
 #include <llrt/tt_cluster.hpp>
 #include "erisc_datamover_builder.hpp"
 #include <set>
+#include <map>
 #include <vector>
 #include <unordered_map>
 #include <queue>
@@ -106,6 +107,13 @@ PhysicalGroupingDescriptor find_and_load_physical_grouping_descriptor(
 std::optional<PhysicalGroupingDescriptor> try_find_and_load_physical_grouping_descriptor(
     const std::optional<std::filesystem::path>& pgd_path = std::nullopt,
     const tt::tt_metal::PhysicalSystemDescriptor* physical_system_descriptor = nullptr);
+// Serialize the resolved inter-mesh port assignment to a YAML file (golden-comparable, debug-logged). The
+// caller supplies a pre-built, sorted map from a boundary label ("M<src>->M<dst>") to a sorted list of
+// per-exit-channel entries "ch<N>(<DIR>)><peer_mesh>:<peer_chip>:ch<M>", so the output is deterministic and
+// independent of the physical host. This captures both the routing direction and the channel number.
+void serialize_intermesh_port_assignment_to_file(
+    const std::map<std::string, std::vector<std::string>>& port_assignment,
+    const std::filesystem::path& output_file_path);
 
 }  // namespace tt::tt_fabric
 
