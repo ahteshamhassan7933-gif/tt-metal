@@ -244,7 +244,7 @@ void MetalContext::initialize(
         is_galaxy_cluster,
         /*are_fd_kernels_on_same_core=*/false,
         rtoptions());
-    if (get_cluster().arch() == tt::ARCH::QUASAR && hal().has_programmable_core_type(HalProgrammableCoreType::DISPATCH)) {
+    if (hal().has_programmable_core_type(HalProgrammableCoreType::DISPATCH)) {
         dispatch_mem_map_[enchantum::to_underlying(CoreType::DISPATCH)] = std::make_unique<DispatchMemMap>(
             CoreType::DISPATCH, num_hw_cqs, hal(), is_galaxy_cluster, are_fd_kernels_on_same_core, rtoptions());
     }

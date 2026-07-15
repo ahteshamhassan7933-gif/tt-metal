@@ -82,8 +82,7 @@ void DispatchKernelInitializer::init(
         is_galaxy_cluster,
         /*are_fd_kernels_on_same_core=*/false,
         descriptor_->rtoptions());
-    if (descriptor_->cluster().arch() == tt::ARCH::QUASAR &&
-        descriptor_->hal().has_programmable_core_type(HalProgrammableCoreType::DISPATCH)) {
+    if (descriptor_->hal().has_programmable_core_type(HalProgrammableCoreType::DISPATCH)) {
         dispatch_mem_map_[enchantum::to_underlying(CoreType::DISPATCH)] = std::make_unique<tt::tt_metal::DispatchMemMap>(
             CoreType::DISPATCH,
             descriptor_->num_cqs(),
