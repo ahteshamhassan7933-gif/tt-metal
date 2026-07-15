@@ -149,6 +149,9 @@ jobs:
           run: |
             mkdir -p generated/test_reports
             ${{ matrix.test-group.cmd }}
+      - name: Dump TLB diagnostics on failure
+        if: ${{ failure() }}
+        uses: ./docker-job/.github/actions/dump-tlb-diagnostics
       - name: Merge test reports
         id: generate-device-perf-report
         if: ${{ !cancelled() }}

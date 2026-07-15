@@ -159,6 +159,9 @@ jobs:
             # step below; the in-test checks are warning-only, so the tests write
             # complete benchmark JSON before validation runs.
             ${{ matrix.test-group.cmd }}
+      - name: Dump TLB diagnostics on failure
+        if: ${{ failure() }}
+        uses: ./docker-job/.github/actions/dump-tlb-diagnostics
       - name: Save environment data
         id: save-environment-data
         if: ${{ !cancelled() }}

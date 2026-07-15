@@ -1,0 +1,79 @@
+name: "Dump TLB diagnostics"
+description: >
+  On Tenstorrent hosts, dump kernel TLB-window allocation state to the job log.
+  Intended to run after a failure to help diagnose "Failed to allocate TLB
+  window" / tt_tlb_alloc ENOMEM (-12) errors, which on a shared box (e.g.
+  bh_quietbox_2) are usually caused by a leaked process still holding TLB
+  windows. Iterates over every Tenstorrent device present on the host. Safe to
+  run anywhere: every file is guarded by an existence check, so this is a no-op
+  on non-Tenstorrent runners and inside containers where debugfs is not mounted.
+
+inputs:
+  device-indices:
+    description: >
+      Space-separated device indices to inspect. Leave empty (default) to
+      auto-discover every Tenstorrent device on the host.
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Dump Tenstorrent TLB diagnostics
+      shell: bash
+      run: |
+        # Diagnostic only: never fail the job on account of this step.
+        set +e
+        echo "::group::Tenstorrent TLB diagnostics"
+
+        # Resolve the set of device indices to inspect: honor the explicit input
+        # if given, otherwise discover them from the driver's proc/debugfs/dev
+        # entries (union, deduplicated, numerically sorted).
+        indices="${{ inputs.device-indices }}"
+        if [ -z "$indices" ]; then
+          indices=$(
+            {
+              for base in /proc/driver/tenstorrent /sys/kernel/debug/tenstorrent /dev/tenstorrent; do
+                [ -d "$base" ] || continue
+                for d in "$base"/*; do
+                  name=$(basename "$d")
+                  case "$name" in ([0-9]*) echo "$name";; esac
+                done
+              done
+            } | sort -n -u
+          )
+        fi
+
+        if [ -z "$indices" ]; then
+          echo "No Tenstorrent devices found; skipping (not a TT host, or debugfs/proc not visible in this container)."
+          echo "::endgroup::"
+          exit 0
+        fi
+
+        echo "Inspecting Tenstorrent device indices: $indices"
+        for idx in $indices; do
+          echo "----- device ${idx} -----"
+          mappings="/sys/kernel/debug/tenstorrent/${idx}/mappings"
+          pids="/proc/driver/tenstorrent/${idx}/pids"
+          for f in "$mappings" "$pids"; do
+            if [ -e "$f" ]; then
+              echo "===== ${f} ====="
+              # debugfs entries typically require root to read.
+              cat "$f" 2>/dev/null \
+                || sudo cat "$f" 2>/dev/null \
+                || echo "(exists but could not be read; needs root?)"
+              echo
+            else
+              echo "MISSING: ${f}"
+            fi
+          done
+          echo "===== processes holding /dev/tenstorrent/${idx} ====="
+          if command -v lsof >/dev/null 2>&1; then
+            lsof "/dev/tenstorrent/${idx}" 2>/dev/null \
+              || echo "(no open handles reported by lsof)"
+          else
+            echo "(lsof not available)"
+          fi
+        done
+        echo "::endgroup::"
+        exit 0

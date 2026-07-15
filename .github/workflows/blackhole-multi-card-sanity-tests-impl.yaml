@@ -115,6 +115,9 @@ jobs:
         with:
           log-file: generated/test_logs/${{ matrix.test-group.name }}.log
           run: ${{ matrix.test-group.cmd }}
+      - name: Dump TLB diagnostics on failure
+        if: ${{ failure() }}
+        uses: ./docker-job/.github/actions/dump-tlb-diagnostics
       - name: Print tt-smi data on failure
         if: ${{ failure() }}
         run: |

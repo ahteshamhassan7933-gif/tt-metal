@@ -171,6 +171,9 @@ jobs:
         with:
           log-file: generated/test_logs/${{ matrix.test-group.name }}.log
           run: ${{ matrix.test-group.cmd }}
+      - name: Dump TLB diagnostics on failure
+        if: ${{ failure() }}
+        uses: ./docker-job/.github/actions/dump-tlb-diagnostics
       - name: Check latency/BW results
         id: check-data
         if: ${{ !cancelled() && matrix.test-group.upload_fabric_data == true }}
