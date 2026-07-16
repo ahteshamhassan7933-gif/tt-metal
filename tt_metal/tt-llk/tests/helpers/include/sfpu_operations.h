@@ -775,7 +775,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::unary_max)
     {
-        // Scalar operand baked in as fp32 bits (5.0f). Golden mirrors this with threshold=5.
+        // Scalar operand baked in as fp32 bits (5.0f). Golden mirrors this with value=5
+        // (_unary_max / _unary_min); the same 0x40a00000u bits are reused by unary_min below.
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,

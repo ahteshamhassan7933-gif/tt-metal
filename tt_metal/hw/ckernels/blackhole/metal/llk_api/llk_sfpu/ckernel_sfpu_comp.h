@@ -16,6 +16,14 @@ namespace sfpu {
 
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp() {
+    // Only the six comparison-to-zero modes below are handled; anything else would leave
+    // `result` uninitialized and store garbage, so reject it at compile time.
+    static_assert(
+        COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
+            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
+            COMP_MODE == SfpuType::greater_than_equal_zero || COMP_MODE == SfpuType::less_than_equal_zero,
+        "calculate_comp supports only: eqz, nez, ltz, gtz, gez, lez");
+
     // fp32 total-order comparison-to-zero. |v| is used to fold ±0 together and to
     // detect NaN: a NaN has |v| whose fp32 bit pattern is strictly greater than +inf
     // (0x7F800000), so `as<vInt>(|v|) > 0x7F800000` isolates it.

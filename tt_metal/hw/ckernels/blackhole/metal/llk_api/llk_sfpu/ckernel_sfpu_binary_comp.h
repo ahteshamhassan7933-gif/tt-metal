@@ -33,11 +33,12 @@ inline constexpr bool unsupported_fp32_compare_v = false;
 // implementation: |a|+|b| folds ±0/subnormals together (sum == 0) and detects NaN
 // (as<vInt>(sum) > +inf bits). dst_reg[] uses sfpi row units (32/tile) vs the raw 64.
 //
-// NOTE: the fp32 comparison paths have no reliable tt-llk python coverage — the float
-// comparison suite (test_sfpu_binary_float) disables Lt/Gt/Le/Ge/Eq/Ne because the
-// generated stimuli produce near-ties. Validate at the ttnn level.
+// NOTE: test_sfpu_binary_float now covers Lt/Gt/Le/Ge/Eq/Ne for the fp32 paths, but only
+// on Blackhole (this sfpi rewrite handles the ±0/subnormal/NaN near-ties that had them
+// globally disabled). The suite gates them off on the other architectures, whose
+// comparison kernels are not yet migrated.
 constexpr int FP32_INF_BITS = 0x7F800000;
-constexpr std::uint32_t dst_tile_size_sfpi_comp = 32;
+constexpr std::uint32_t dst_tile_size_sfpi = 32;
 
 template <int ITERATIONS, SfpuType RELATIONAL_OP>
 inline void calculate_binary_comp_fp32_equal(
@@ -49,8 +50,8 @@ inline void calculate_binary_comp_fp32_equal(
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi_comp];
-        sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi_comp];
+        sfpi::vFloat a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
         sfpi::vFloat sum = sfpi::abs(a) + sfpi::abs(b);
         sfpi::vInt sum_bits = sfpi::as<sfpi::vInt>(sum);
         sfpi::vFloat result = default_result;
@@ -65,7 +66,7 @@ inline void calculate_binary_comp_fp32_equal(
         v_if(sum_bits > FP32_INF_BITS) { result = default_result; }
         v_endif;
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi_comp] = result;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }
 }
@@ -82,8 +83,8 @@ inline void calculate_binary_comp_fp32_strict_ordered(
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat a = sfpi::dst_reg[dst_index_a * dst_tile_size_sfpi_comp];
-        sfpi::vFloat b = sfpi::dst_reg[dst_index_b * dst_tile_size_sfpi_comp];
+        sfpi::vFloat a = sfpi::dst_reg[dst_index_a * dst_tile_size_sfpi];
+        sfpi::vFloat b = sfpi::dst_reg[dst_index_b * dst_tile_size_sfpi];
         sfpi::vFloat sum = sfpi::abs(a) + sfpi::abs(b);
         sfpi::vInt sum_bits = sfpi::as<sfpi::vInt>(sum);
         sfpi::vFloat result = 0.0f;
@@ -95,7 +96,7 @@ inline void calculate_binary_comp_fp32_strict_ordered(
         v_if(sum_bits > FP32_INF_BITS) { result = 0.0f; }
         v_endif;
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi_comp] = result;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }
 }
@@ -112,8 +113,8 @@ inline void calculate_binary_comp_fp32_weak_ordered(
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat a = sfpi::dst_reg[dst_index_a * dst_tile_size_sfpi_comp];
-        sfpi::vFloat b = sfpi::dst_reg[dst_index_b * dst_tile_size_sfpi_comp];
+        sfpi::vFloat a = sfpi::dst_reg[dst_index_a * dst_tile_size_sfpi];
+        sfpi::vFloat b = sfpi::dst_reg[dst_index_b * dst_tile_size_sfpi];
         sfpi::vFloat sum = sfpi::abs(a) + sfpi::abs(b);
         sfpi::vInt sum_bits = sfpi::as<sfpi::vInt>(sum);
         sfpi::vFloat result = 1.0f;
@@ -125,7 +126,7 @@ inline void calculate_binary_comp_fp32_weak_ordered(
         v_if(sum_bits > FP32_INF_BITS) { result = 0.0f; }
         v_endif;
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi_comp] = result;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }
 }
@@ -153,12 +154,10 @@ inline void calculate_binary_comp_fp32(
     }
 }
 
-// Int32 relational comparisons. Normalize to LT(a, b) or GE(a, b):
-//   lt(a,b) = LT(a,b)           gt(a,b) = LT(b,a)
-//   ge(a,b) = GE(a,b)           le(a,b) = GE(b,a)
-// Force b's top bit to 0 for LT or 1 for GE, subtract from a, then fold the
-// original sign relationship with the subtraction result. The final shift
-// converts the selected top bit to 0 or 1.
+// Int32 relational comparisons (lt/gt/le/ge). The INT32 Dest load converts sign-magnitude
+// <-> 2's-complement, so the loaded vInt lanes are true 2's-complement and sfpi's native
+// signed comparisons order them directly — no operand swap or top-bit/subtract fold (that
+// raw-TTI scheme now only survives in the still-unmigrated uint path below).
 template <bool APPROXIMATION_MODE, int ITERATIONS, SfpuType RELATIONAL_OP>
 inline void calculate_binary_comp_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
@@ -169,8 +168,8 @@ inline void calculate_binary_comp_int32(
 
     // INT32 load layout converts Dest sign-magnitude <-> 2's-complement, so the loaded
     // vInt lanes are true 2's-complement and sfpi's signed comparisons order them correctly.
-    // dst_reg[] indexes in sfpi row units (32/tile), unlike the raw TT_SFPLOAD immediate (64).
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    // dst_reg[] indexes in sfpi row units (dst_tile_size_sfpi = 32/tile), unlike the raw
+    // TT_SFPLOAD immediate (64).
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -200,8 +199,10 @@ inline void calculate_binary_comp_int32(
 // UInt32/UInt16 relational comparisons. Normalize to LT(a, b) or GE(a, b):
 //   lt(a,b) = LT(a,b)           gt(a,b) = LT(b,a)
 //   ge(a,b) = GE(a,b)           le(a,b) = GE(b,a)
-// UInt32 uses the same subtract/fold structure as Int32. On Blackhole, LO16
-// zero-extends UInt16 values, so sign-magnitude compare matches uint16 order.
+// UInt32 keeps the raw-TTI force-MSB / 2's-comp-subtract / sign-fold scheme to emulate
+// unsigned ordering with signed hardware compares (Int32 above no longer does — it uses
+// native sfpi signed compares). On Blackhole, LO16 zero-extends UInt16 values, so a
+// sign-magnitude compare already matches uint16 order.
 //
 // NOTE (sfpi conversion): still raw TTI. The metal/tt-llk binary-comparison dispatch
 // (sfpu_operations.h) only routes Int32 -> calculate_binary_comp_int32 and everything

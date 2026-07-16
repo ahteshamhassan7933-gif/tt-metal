@@ -78,6 +78,28 @@ def test_sfpu_binary_float(
     if formats.input_format.is_32_bit() and dest_acc == DestAccumulation.No:
         pytest.skip("Float32 inputs with dest_acc=No are not supported")
 
+    # The fp32 comparison ops were rewritten to sfpi only on Blackhole (this PR).
+    # The Wormhole/Quasar comparison kernels are unchanged and still hit the
+    # near-tie stimuli mismatch that had these ops globally disabled, so keep them
+    # gated to Blackhole until those architectures are migrated too.
+    fp32_comparison_ops = {
+        MathOperation.SfpuElwLt,
+        MathOperation.SfpuElwGt,
+        MathOperation.SfpuElwLe,
+        MathOperation.SfpuElwGe,
+        MathOperation.SfpuElwEq,
+        MathOperation.SfpuElwNe,
+    }
+    if (
+        mathop in fp32_comparison_ops
+        and TestConfig.CHIP_ARCH != ChipArchitecture.BLACKHOLE
+    ):
+        pytest.skip(
+            "fp32 binary comparisons are only migrated to sfpi on Blackhole; the "
+            "unchanged comparison kernels on other architectures regenerate the "
+            "near-tie stimuli failures that had these ops globally disabled."
+        )
+
     if (
         TestConfig.CHIP_ARCH == ChipArchitecture.BLACKHOLE
         and formats.input_format == DataFormat.Float16
@@ -159,16 +181,15 @@ def test_sfpu_binary_div(formats, dest_acc):
         MathOperation.SfpuElwMax,
         MathOperation.SfpuElwMin,
     ],
-    dest_acc=[DestAccumulation.Yes],
 )
 def test_sfpu_binary_int(
     formats,
-    dest_acc,
     mathop,
 ):
+    # Int32 SFPU binary ops only run with dest accumulation enabled.
     sfpu_binary(
         formats,
-        dest_acc,
+        DestAccumulation.Yes,
         mathop,
     )
 
@@ -184,20 +205,18 @@ def test_sfpu_binary_int(
         MathOperation.SfpuElwMax,
         MathOperation.SfpuElwMin,
     ],
-    dest_acc=[DestAccumulation.Yes],
 )
 def test_sfpu_binary_uint_max_min(
     formats,
-    dest_acc,
     mathop,
 ):
-    # Exercises the IS_UNSIGNED path of calculate_binary_max_min_int32. The
-    # default UInt32 stimuli are drawn from [0, 2^30) (MSB clear), which is the
-    # range Dest's sign-magnitude int32 storage can represent, so the sign-fold
-    # unsigned compare agrees with the golden here.
+    # Exercises the IS_UNSIGNED path of calculate_binary_max_min_int32. The default
+    # UInt32 stimuli span the full [0, 2^32 - 2] range (default_spec_for_format), so
+    # roughly half the draws have the MSB set and reach the unsigned sign-fold compare;
+    # the golden compares true unsigned magnitudes, so the two must agree there.
     sfpu_binary(
         formats,
-        dest_acc,
+        DestAccumulation.Yes,
         mathop,
     )
 

@@ -6,7 +6,6 @@
 #pragma once
 
 #include <array>
-#include <climits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -17,40 +16,35 @@ namespace ckernel
 namespace sfpu
 {
 
-// Truncate toward zero. Implemented purely in sfpi: take the magnitude, round-to-nearest
-// into int16, correct any overshoot back down, pass through values outside the int16 range
-// (which have no fractional part in that range), then restore the sign.
-sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat in)
+// Truncate toward zero, purely in sfpi. Mirror _round_even_'s 2**23 exponent trick to
+// round |v| to the nearest integer, then step back toward zero so |result| <= |v|. Every
+// fp32 with |v| < 2**23 is covered exactly (unlike an int16/int32 round-trip, which caps
+// the representable magnitude and silently passes non-integers back unchanged). Values with
+// |v| >= 2**23 (including +/-inf) already have no fractional part, and NaN (exp == 128)
+// lands in the same pass-through branch, so both are returned unchanged; copysgn preserves
+// the sign of +/-0 and negative results.
+sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat v)
 {
-    sfpi::vFloat result = in;
+    sfpi::vFloat mag = sfpi::setsgn(v, 0); // |v|
 
-    v_if (in < 0)
+    // For all 0 <= x < 2**23, (x + 2**23) - 2**23 rounds x to the nearest integer.
+    sfpi::vFloat tmp = mag;
+    tmp += 0x1.p23f;
+    sfpi::vInt exp = sfpi::exexp(v);
+    tmp += -0x1.p23f;
+
+    // Round-to-nearest may overshoot the magnitude; step back down toward zero.
+    v_if (tmp > mag)
     {
-        result = 0 - result;
+        tmp = tmp - 1.0f;
     }
     v_endif;
 
-    sfpi::vFloat mag = result;
-    result           = sfpi::int32_to_float(sfpi::float_to_int16(mag, sfpi::RoundMode::Nearest), sfpi::RoundMode::Nearest);
-
-    // Round-to-nearest may overshoot the magnitude; correct down toward zero.
-    v_if (result > mag)
+    // |v| >= 2**23 (incl. +/-inf) and NaN have no fractional part -> pass through unchanged.
+    sfpi::vFloat result = v;
+    v_if (exp < 23)
     {
-        result = result - 1;
-    }
-    v_endif;
-
-    // float_to_int16 only spans [0, SHRT_MAX] for the magnitude; larger values have no
-    // fractional part representable here, so pass them through unchanged.
-    v_if (mag >= SHRT_MAX)
-    {
-        result = mag;
-    }
-    v_endif;
-
-    v_if (in < 0)
-    {
-        result = 0 - result;
+        result = sfpi::copysgn(tmp, v);
     }
     v_endif;
 
