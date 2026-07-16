@@ -31,10 +31,12 @@ namespace tt::tt_metal {
 namespace {
 
 template <typename T>
-std::optional<T> read_telemetry_impl(ChipId chip, const CoreCoord& virtual_core, uint32_t signature, uint32_t version) {
-    // Telemetry lives at a fixed dispatch-core-local L1 offset assigned by DispatchMemMap.
-    // Prefetch and dispatch both use this section depending on which one is running on the core.
-    const auto& dispatch_mem_map = MetalContext::instance().dispatch_mem_map();
+std::optional<T> read_telemetry_impl(
+    ChipId chip, const CoreCoord& virtual_core, uint32_t signature, uint32_t version, uint8_t cq_id) {
+    // Telemetry lives at a fixed dispatch-core-local L1 offset assigned by DispatchMemMap. Prefetch and dispatch
+    // both use this section depending on which one is running on the core;.
+    const CoreType dispatch_core_type = MetalContext::instance().get_dispatch_core_manager().get_dispatch_core_type();
+    const auto& dispatch_mem_map = MetalContext::instance().dispatch_mem_map(dispatch_core_type, cq_id);
     uint32_t addr = dispatch_mem_map.get_device_command_queue_addr(CommandQueueDeviceAddrType::DISPATCH_TELEMETRY);
 
     // Make sure any in-flight kernel writes to L1 are visible before we sample.
@@ -85,14 +87,16 @@ T calc_delta(T current, T last) {
 
 }  // namespace
 
-std::optional<DispatchCoreTelemetry> read_dispatch_core_telemetry(ChipId chip, const CoreCoord& virtual_core) {
+std::optional<DispatchCoreTelemetry> read_dispatch_core_telemetry(
+    ChipId chip, const CoreCoord& virtual_core, uint8_t cq_id) {
     return read_telemetry_impl<DispatchCoreTelemetry>(
-        chip, virtual_core, DISPATCH_CORE_TELEMETRY_SIGNATURE, DISPATCH_TELEMETRY_VERSION);
+        chip, virtual_core, DISPATCH_CORE_TELEMETRY_SIGNATURE, DISPATCH_TELEMETRY_VERSION, cq_id);
 }
 
-std::optional<PrefetchCoreTelemetry> read_prefetch_core_telemetry(ChipId chip, const CoreCoord& virtual_core) {
+std::optional<PrefetchCoreTelemetry> read_prefetch_core_telemetry(
+    ChipId chip, const CoreCoord& virtual_core, uint8_t cq_id) {
     return read_telemetry_impl<PrefetchCoreTelemetry>(
-        chip, virtual_core, PREFETCH_CORE_TELEMETRY_SIGNATURE, DISPATCH_TELEMETRY_VERSION);
+        chip, virtual_core, PREFETCH_CORE_TELEMETRY_SIGNATURE, DISPATCH_TELEMETRY_VERSION, cq_id);
 }
 
 class DispatchTelemetry::Impl {
@@ -338,7 +342,7 @@ public:
 
             for (const auto& core : cq_entries) {
                 if (core.role == CoreRole::PREFETCH || core.role == CoreRole::PREFETCH_D) {
-                    auto telemetry = read_prefetch_core_telemetry(chip_, core.virtual_core);
+                    auto telemetry = read_prefetch_core_telemetry(chip_, core.virtual_core, core.cq_id);
                     if (telemetry) {
                         TT_ASSERT(!found_prefetch_core, "Ensure only one prefetcher is found");
                         found_prefetch_core = true;
@@ -346,7 +350,7 @@ public:
                     }
                 }
                 if (core.role == CoreRole::DISPATCH || core.role == CoreRole::DISPATCH_D) {
-                    auto telemetry = read_dispatch_core_telemetry(chip_, core.virtual_core);
+                    auto telemetry = read_dispatch_core_telemetry(chip_, core.virtual_core, core.cq_id);
                     if (telemetry) {
                         // TODO: for now
                         TT_ASSERT(!found_dispatch_core, "Ensure only worker dispatch is found");

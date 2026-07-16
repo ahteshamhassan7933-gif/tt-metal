@@ -18,19 +18,23 @@ namespace tt::tt_metal {
  *
  * @param chip         Chip that owns the dispatch core.
  * @param virtual_core Virtual, NOC-addressable coord of the dispatch core to sample.
+ * @param cq_id        Command queue whose dispatch kernel is running on virtual_core.
  * @return Telemetry data on success, or std::nullopt if the buffer fails signature/version
  *         validation (a warning is logged in that case).
  */
-std::optional<DispatchCoreTelemetry> read_dispatch_core_telemetry(ChipId chip, const CoreCoord& virtual_core);
+std::optional<DispatchCoreTelemetry> read_dispatch_core_telemetry(
+    ChipId chip, const CoreCoord& virtual_core, uint8_t cq_id = 0);
 
 /**
  * @brief Read the PrefetchCoreTelemetry block from a prefetch core's L1.
  *
  * @param chip         Chip that owns the prefetch core.
  * @param virtual_core Virtual, NOC-addressable coord of the prefetch core to sample.
+ * @param cq_id        Command queue whose prefetch kernel is running on virtual_core.
  * @return Telemetry data on success, or std::nullopt if the buffer fails signature/version
  *         validation (a warning is logged in that case).
  */
-std::optional<PrefetchCoreTelemetry> read_prefetch_core_telemetry(ChipId chip, const CoreCoord& virtual_core);
+std::optional<PrefetchCoreTelemetry> read_prefetch_core_telemetry(
+    ChipId chip, const CoreCoord& virtual_core, uint8_t cq_id = 0);
 
 }  // namespace tt::tt_metal
