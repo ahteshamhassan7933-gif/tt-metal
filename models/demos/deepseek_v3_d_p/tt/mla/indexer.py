@@ -670,11 +670,10 @@ class TtIndexer:
                 weights,
                 chunk_start_idx=start_pos,
                 program_config=cfg,
-                cluster_axis=self.sp_axis,
-                # TP×SP: name the TP axis the query was sub-sharded over so the score adds each device's
-                # tp_rank*Sq' block-cyclic sub-offset — rotation-EXACT (vs the flat cluster_axis=None path,
-                # which is linear-approximate under a mid-slab start). None when the query stays SP-only.
-                seq_subshard_axis=self.tp_axis if tpsp else None,
+                # Seq shard axes, outermost (SP ring) first. TP×SP adds the TP axis so the score adds each
+                # device's tp_rank*Sq' block-cyclic sub-offset — rotation-EXACT (vs the flat [] path, which is
+                # linear-approximate under a mid-slab start). SP-only ([sp]) when the query stays SP-sharded.
+                seq_shard_axes=[self.sp_axis, self.tp_axis] if tpsp else [self.sp_axis],
                 cache_batch_idx=None,  # k_full is already sliced to this slot (batch-1) → no in-kernel select
                 block_cyclic_sp_axis=self.sp_axis,
                 block_cyclic_chunk_local=seq_len,  # cache slab == chunk_size_global / sp (== Sq'·tp when TP-split)
@@ -688,7 +687,7 @@ class TtIndexer:
                 weights,
                 chunk_start_idx=start_pos,
                 program_config=cfg,
-                cluster_axis=self.sp_axis,
+                seq_shard_axes=[self.sp_axis],
             )
         # wq_b replicated -> each chip already holds the COMPLETE head-summed logit, so there is NO
         # partial-logit all-reduce over tp. This is the win: the removed step was a 2-CCL (RS+AG) all-reduce
