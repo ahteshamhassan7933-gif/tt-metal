@@ -331,10 +331,6 @@ def fused_decay_and_write_ttnn(
     K = h.shape[2]
     V = h.shape[3]
 
-    # decay: [B, H] -> [B, H, 1, 1]
-    # decay_t is already exp(g_t) in BF16; no typecast needed.
-    decay = ttnn.reshape(decay_t, [B, H, 1, 1], memory_config=ttnn.L1_MEMORY_CONFIG)
-
     # beta: [B, H] -> [B, H, 1, 1]
     beta_expanded = ttnn.reshape(beta_t, [B, H, 1, 1], memory_config=ttnn.L1_MEMORY_CONFIG)
 
@@ -344,23 +340,11 @@ def fused_decay_and_write_ttnn(
     # delta: [B, H, V] -> [B, H, 1, V]
     d_row = ttnn.reshape(delta, [B, H, 1, V], memory_config=None)
 
-    k_col = ttnn.to_memory_config(k_col, ttnn.DRAM_MEMORY_CONFIG)
-    d_row = ttnn.to_memory_config(d_row, ttnn.DRAM_MEMORY_CONFIG)
-
-    matmul_compute_cfg = ttnn.WormholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi2,
-        math_approx_mode=False,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=False,
-    )
-
-    outer = ttnn.matmul(
-        k_col,
-        d_row,
-        memory_config=None,
-        compute_kernel_config=matmul_compute_cfg,
-        program_config=None,
-    )
+    # Outer product k_t ⊗ delta as a broadcast eltwise multiply:
+    #   k_col [B, H, K, 1] * d_row [B, H, 1, V] -> [B, H, K, V].
+    # The matmul form has inner dim 1 (no reduction), so this is the same math with
+    # one fewer matmul launch and no DRAM round-trip for k_col/d_row.
+    outer = ttnn.multiply(k_col, d_row, memory_config=None)
 
     # apply beta
     outer = ttnn.multiply(
@@ -373,6 +357,8 @@ def fused_decay_and_write_ttnn(
     # When apply_decay is False, h has already been decayed by the caller (canonical
     # decay -> read -> write order), so only the outer product is added here.
     if apply_decay:
+        # decay: [B, H] -> [B, H, 1, 1]. decay_t is already exp(g_t); no typecast needed.
+        decay = ttnn.reshape(decay_t, [B, H, 1, 1], memory_config=ttnn.L1_MEMORY_CONFIG)
         h = ttnn.multiply(h, decay)
     h = ttnn.add(h, outer)
 
@@ -478,6 +464,7 @@ def recurrent_gated_delta_rule_decode_ttnn(
     initial_state=None,
     device=None,
     high_precision=False,
+    prenormalized=False,
 ):
     """
     Optimized single-token (T=1) decode path for gated delta rule.
@@ -497,6 +484,11 @@ def recurrent_gated_delta_rule_decode_ttnn(
         scale: float
         initial_state: [B, H, K, V]
         device: ttnn device
+        prenormalized: when True, q/k are assumed already L2-normalized and q already
+            scaled by the caller, so the internal l2_norm + scale are skipped. Lets the
+            caller normalize at num_key_heads BEFORE the GVA repeat_interleave (fewer
+            vectors) — the repeats are exact copies, so the result is unchanged. Default
+            off → all other callers are byte-unchanged.
 
     Returns:
         output: [B, 1, H, V]
@@ -522,13 +514,16 @@ def recurrent_gated_delta_rule_decode_ttnn(
         beta = ttnn.typecast(beta, ttnn.float32)
         g = ttnn.typecast(g, ttnn.float32)
 
-    # L2 norm
-    q = l2_norm_ttnn(q, dim=-1)
-    k = l2_norm_ttnn(k, dim=-1)
+    # L2 norm + scale. Skipped when the caller already did both (prenormalized) — see
+    # the prenormalized arg: normalizing before the GVA repeat_interleave is cheaper and
+    # numerically identical because the repeats are exact copies.
+    if not prenormalized:
+        q = l2_norm_ttnn(q, dim=-1)
+        k = l2_norm_ttnn(k, dim=-1)
 
-    if scale is None:
-        scale = K**-0.5
-    q = ttnn.multiply(q, scale, memory_config=ttnn.L1_MEMORY_CONFIG)
+        if scale is None:
+            scale = K**-0.5
+        q = ttnn.multiply(q, scale, memory_config=ttnn.L1_MEMORY_CONFIG)
 
     # Reshape directly to shapes needed by matmul (skip intermediate 3D form)
     # q and k need [B, H, 1, K] for matmul against h [B, H, K, V]
@@ -539,9 +534,6 @@ def recurrent_gated_delta_rule_decode_ttnn(
     v_t = ttnn.reshape(v, [B, H, V], memory_config=ttnn.L1_MEMORY_CONFIG)
     beta_t = ttnn.reshape(beta, [B, H], memory_config=ttnn.L1_MEMORY_CONFIG)
     g_t = ttnn.reshape(g, [B, H], memory_config=ttnn.L1_MEMORY_CONFIG)
-
-    # Compute decay
-    decay_t = ttnn.exp(g_t, memory_config=ttnn.L1_MEMORY_CONFIG)
 
     # Ensure state is ready
     h = initial_state
@@ -575,8 +567,10 @@ def recurrent_gated_delta_rule_decode_ttnn(
     # Canonical gated-delta-rule order: DECAY the state BEFORE reading from it. The FLA
     # reference and the chunked prefill path both decay-then-read; reading the un-decayed
     # state makes the delta correction (v - k·h) use the wrong state.
-    decay_bhkv = ttnn.reshape(decay_t, [B, H, 1, 1], memory_config=ttnn.L1_MEMORY_CONFIG)
-    h = ttnn.multiply(h, decay_bhkv)
+    # exp(g) is fused as a pre-activation on the multiply's second operand, so decay =
+    # exp(g_bhkv) is computed inside the same op instead of a separate ttnn.exp.
+    g_bhkv = ttnn.reshape(g_t, [B, H, 1, 1], memory_config=ttnn.L1_MEMORY_CONFIG)
+    h = ttnn.multiply(h, g_bhkv, input_tensor_b_activations=[ttnn.UnaryOpType.EXP])
 
     # Read from the DECAYED state: v_read = k @ h  (k_row already [B,H,1,K] TILE_LAYOUT)
     v_read = ttnn.matmul(
@@ -587,8 +581,10 @@ def recurrent_gated_delta_rule_decode_ttnn(
     # Delta and state update — write the outer product WITHOUT re-decaying (h already decayed).
     delta = ttnn.subtract(v_t, v_read, memory_config=None)
     k_t = ttnn.reshape(k_row, [B, H, K], memory_config=None)
+    # decay_t is unused here (apply_decay=False → h is already decayed above); pass g_bhkv
+    # to satisfy the signature without recomputing a decay tensor.
     h = fused_decay_and_write_ttnn(
-        h=h, k_t=k_t, delta=delta, decay_t=decay_t, beta_t=beta_t, device=device, apply_decay=False
+        h=h, k_t=k_t, delta=delta, decay_t=g_bhkv, beta_t=beta_t, device=device, apply_decay=False
     )
 
     # Query state: o = q @ h  (q_row already [B,H,1,K] TILE_LAYOUT)
@@ -612,6 +608,7 @@ def recurrent_gated_delta_rule_decode_inplace_ttnn(
     scale=None,
     device=None,
     high_precision=False,
+    prenormalized=False,
 ):
     """Like recurrent_gated_delta_rule_decode_ttnn but writes state back to pre-allocated buffer.
 
@@ -629,6 +626,7 @@ def recurrent_gated_delta_rule_decode_inplace_ttnn(
         initial_state=state_buffer,
         device=device,
         high_precision=high_precision,
+        prenormalized=prenormalized,
     )
     # Copy new state back to pre-allocated buffer for trace consistency
     ttnn.copy(new_h, state_buffer)

@@ -11,6 +11,7 @@ import torch
 import ttnn
 
 from .ttnn_delta_rule_ops import (
+    l2_norm_ttnn,
     recurrent_gated_delta_rule_ttnn,
     recurrent_gated_delta_rule_decode_ttnn,
     recurrent_gated_delta_rule_decode_inplace_ttnn,
@@ -763,6 +764,17 @@ def gated_deltanet_forward_ttnn(
     k = ttnn.reshape(k, [B, T, num_heads, head_k_dim])
     v = ttnn.reshape(v, [B, T, num_v_heads, head_v_dim])
 
+    # Decode (T=1): L2-normalize q/k and scale q HERE — at num_heads, before the GVA expand.
+    # repeat_interleave produces exact copies, so normalizing before vs. after is identical,
+    # but this touches num_heads vectors instead of num_v_heads (GVA-ratio fewer). The decode
+    # op is then invoked with prenormalized=True. Prefill/recurrent (T>1) still normalize
+    # internally (the chunk-prefill adapter L2-norms q/k itself), so leave those untouched.
+    prenormalized_decode = T == 1
+    if prenormalized_decode:
+        q = l2_norm_ttnn(q, dim=-1)
+        k = l2_norm_ttnn(k, dim=-1)
+        q = ttnn.multiply(q, head_k_dim**-0.5, memory_config=mc)
+
     # GVA: repeat q,k
     if num_v_heads > num_heads:
         repeats = num_v_heads // num_heads
@@ -829,6 +841,7 @@ def gated_deltanet_forward_ttnn(
                 g=g,
                 state_buffer=recurrent_state,
                 device=device,
+                prenormalized=prenormalized_decode,
             )
         else:
             o, new_state = recurrent_gated_delta_rule_decode_ttnn(
@@ -839,6 +852,7 @@ def gated_deltanet_forward_ttnn(
                 g=g,
                 initial_state=recurrent_state,
                 device=device,
+                prenormalized=prenormalized_decode,
             )
     else:
         o, new_state = recurrent_gated_delta_rule_ttnn(

@@ -18,6 +18,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
+    l2_norm_ttnn,
     recurrent_gated_delta_rule_decode_ttnn,
 )
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_seq import (
@@ -388,7 +389,26 @@ class TPGatedDeltaNet:
         v = ttnn.reshape(ttnn.slice(conv, (0, 0, 2 * kd), (1, B, self.qkv_dim_tp)), (B, Nv, Dv))
         ttnn.deallocate(conv)
 
-        # expand Q/K from Nk to Nv heads (GQA); recurrence fn L2-norms + scales internally
+        # fp32 decode step DEFAULT (decode-drift mitigation). The per-step gated-delta recurrence
+        # h = decay*h + beta*(k⊗delta) compounds every token; in bf16, `decay = exp(g)` (near 1.0)
+        # quantizes coarsely and the error accumulates over a long decode → late-generation
+        # repetition collapse. high_precision runs the whole step in fp32 (pairs with the fp32
+        # rec_state default). QWEN35_GDN_DECODE_BF16=1 reverts to the bf16 step.
+        high_precision = os.environ.get("QWEN35_GDN_DECODE_BF16") != "1"
+
+        # L2-normalize q/k and scale q at Nk heads, BEFORE the GQA expand (prenormalized=True
+        # below then skips the op's internal norm+scale). repeat_interleave produces exact copies,
+        # so normalizing before vs. after is identical, but this touches Nk heads instead of Nv
+        # (rf× fewer vectors). Match the step dtype: normalize in fp32 when high_precision so the
+        # norm keeps the precision the op would have used internally (decode-drift mitigation).
+        if high_precision:
+            q = ttnn.typecast(q, ttnn.float32)
+            k = ttnn.typecast(k, ttnn.float32)
+        q = l2_norm_ttnn(q, dim=-1)
+        k = l2_norm_ttnn(k, dim=-1)
+        q = ttnn.multiply(q, self.scale)
+
+        # expand Q/K from Nk to Nv heads (GQA)
         rf = Nv // Nk
         q = ttnn.repeat_interleave(q, rf, dim=1)
         k = ttnn.repeat_interleave(k, rf, dim=1)
@@ -402,21 +422,17 @@ class TPGatedDeltaNet:
         ttnn.deallocate(a)
         g = ttnn.reshape(g, (B, 1, Nv))
 
-        # fp32 decode step DEFAULT (decode-drift mitigation). The per-step gated-delta recurrence
-        # h = decay*h + beta*(k⊗delta) compounds every token; in bf16, `decay = exp(g)` (near 1.0)
-        # quantizes coarsely and the error accumulates over a long decode → late-generation
-        # repetition collapse. high_precision runs the whole step in fp32 (pairs with the fp32
-        # rec_state default). QWEN35_GDN_DECODE_BF16=1 reverts to the bf16 step.
         o, new_rec = recurrent_gated_delta_rule_decode_ttnn(
             q,
             k,
             v,
             beta,
             g,
-            scale=self.scale,
+            scale=self.scale,  # unused when prenormalized=True (scale already applied above)
             initial_state=self.rec_state,
             device=self.mesh,
-            high_precision=(os.environ.get("QWEN35_GDN_DECODE_BF16") != "1"),
+            high_precision=high_precision,
+            prenormalized=True,
         )
         if self._stable_state:
             # In-place update keeps rec_state's address fixed so the decode trace
