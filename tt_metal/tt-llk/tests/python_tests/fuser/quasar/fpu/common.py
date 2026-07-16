@@ -25,7 +25,25 @@ def configure_math(
     )
 
 
-def math_pack_sync_init(dest_sync: str, dest_acc: str) -> str:
+def math_pack_sync_init(
+    dest_sync: str,
+    dest_acc: str,
+    sfpu_before_first_pack: bool = False,
+    sfpu_in_math: bool = False,
+    any_sfpu_in_math: bool = False,
+) -> str:
+    if sfpu_in_math:
+        return (
+            "set_up_dest_dvalid_per_thread<dest_dvalid_client::FPU>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
+            "set_up_dest_dvalid_per_thread<dest_dvalid_client::SFPU>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
+        )
+    if sfpu_before_first_pack:
+        return "set_up_dest_dvalid_per_thread<dest_dvalid_client::FPU>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
+    if any_sfpu_in_math:
+        return (
+            "set_up_dest_dvalid_per_thread<dest_dvalid_client::FPU>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
+            "set_up_dest_dvalid_per_thread<dest_dvalid_client::SFPU>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
+        )
     return "set_up_dest_dvalid_per_thread<dest_dvalid_client::FPU>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});\n"
 
 

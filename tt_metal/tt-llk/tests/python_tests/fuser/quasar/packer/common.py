@@ -43,7 +43,19 @@ def l1_accumulation_config(pack_l1_accumulation: L1Accumulation) -> str:
     return f"_llk_pack_set_l1_acc_<p_pacr::PACK0>({l1_acc});\n"
 
 
-def pack_dest_init(dest_sync: str, dest_acc: str) -> str:
+def pack_dest_init(
+    dest_sync: str,
+    dest_acc: str,
+    sfpu_before_first_pack: bool = False,
+    sfpu_in_math: bool = False,
+) -> str:
+    if sfpu_before_first_pack:
+        return (
+            "set_up_dest_dvalid_per_thread<dest_dvalid_client::SFPU>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
+            "set_up_dest_dvalid_per_thread<dest_dvalid_client::PACK>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
+        )
+    if sfpu_in_math:
+        return "set_up_dest_dvalid_per_thread<dest_dvalid_client::PACK>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});\n"
     return "set_up_dest_dvalid_per_thread<dest_dvalid_client::PACK>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});\n"
 
 
@@ -59,3 +71,13 @@ def packer_sync_with_unpacker(has_pack_consumer: bool) -> str:
     if has_pack_consumer:
         return "t6_semaphore_post<>(semaphore::PACK_DONE);\n"
     return ""
+
+
+def pack_reduce_mask_config(operation: "FusedOperation") -> str:
+    reduce_dim = operation.reduce_dim.cpp_enum_value
+    tensor_shape = operation.tile_shape.cpp_value
+    return f"_llk_pack_reduce_mask_config_<{reduce_dim}>({tensor_shape});\n"
+
+
+def pack_reduce_mask_clear() -> str:
+    return "_llk_pack_reduce_mask_clear_();\n"

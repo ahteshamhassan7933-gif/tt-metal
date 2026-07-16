@@ -32,6 +32,7 @@ class GlobalConfig:
     perf_run_type: PerfRunType = None
     loop_factor: int = 16
     sentinel: FuserSentinel = field(default_factory=FuserSentinel)
+    any_sfpu_in_math: bool = False
 
     @property
     def skip_unpack_init(self) -> bool:
@@ -77,6 +78,10 @@ class FuserConfig(TestConfig):
 
         if self.global_config.architecture is None:
             self.global_config.architecture = self.CHIP_ARCH
+
+        self.global_config.any_sfpu_in_math = any(
+            op.math.sfpu_in_math for op in pipeline
+        )
 
     def generate_variant_hash(self):
         NON_COMPILATION_ARGUMENTS = [
