@@ -9,6 +9,9 @@
 #include "tilize_single_core_program_factory.hpp"
 #include "tilize_multi_core_sharded_program_factory.hpp"
 #include "tilize_multi_core_retile_program_factory.hpp"
+
+#include <algorithm>
+#include <array>
 #include <tt-metalium/constants.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/hal.hpp>
@@ -19,6 +22,8 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 
 namespace {
+constexpr std::array<uint32_t, 5> supported_tile_heights = {tt::constants::TILE_HEIGHT, 16, 8, 4, 2};
+
 // A "retile" tilize takes an already-tiled input whose tile shape differs from the tile shape
 // requested on the op, and re-lays it out into the requested tile shape.
 bool is_retile(
@@ -162,6 +167,11 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
         "tilize requires tile width {}, got {}",
         tt::constants::TILE_WIDTH,
         tile_width);
+    TT_FATAL(
+        std::find(supported_tile_heights.begin(), supported_tile_heights.end(), tile_height) !=
+            supported_tile_heights.end(),
+        "tilize requires tile height to be one of {{32, 16, 8, 4, 2}}, got {}",
+        tile_height);
 
     // Blocked (exponent-shared) formats pack a full 32-row tile; a tiny tile height would split a
     // block across faces incorrectly, so reject that combination.
