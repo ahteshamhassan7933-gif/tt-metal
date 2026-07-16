@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <tuple>
 #include <variant>
 
 #include "ttnn/device_operation.hpp"
@@ -20,6 +21,12 @@ struct RunningStatistics {
         DataType input_dtype;
         std::optional<DataType> dtype;
         DataType get_dtype() const;
+
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("momentum", "memory_config", "compute_kernel_config", "input_dtype", "dtype");
+        auto attribute_values() const {
+            return std::forward_as_tuple(momentum, memory_config, compute_kernel_config, input_dtype, dtype);
+        }
     };
 
     struct tensor_args_t {
@@ -45,7 +52,6 @@ struct RunningStatistics {
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
-    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 }  // namespace ttnn::operations::normalization
 
