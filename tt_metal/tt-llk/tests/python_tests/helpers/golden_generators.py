@@ -3197,10 +3197,7 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         return float(t1 != t2)
 
     def _maximum(self, t1, t2):
-        # Elementwise max. Values are compared as-is; for Int32/UInt32 the stimuli
-        # span the full data-format range (including MSB-set UInt32 values), and this
-        # golden compares the true (signed/unsigned) magnitudes torch infers from the
-        # tensor dtype, matching the kernel's ordering for that format.
+        # Elementwise max, comparing signed/unsigned magnitudes per the tensor dtype.
         return t1 if t1 >= t2 else t2
 
     def _minimum(self, t1, t2):

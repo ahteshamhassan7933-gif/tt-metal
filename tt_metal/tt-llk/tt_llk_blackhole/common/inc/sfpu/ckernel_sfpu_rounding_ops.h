@@ -3,6 +3,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Truncate toward zero purely in sfpi: reuse _round_even_'s 2**23 trick to round |v|, then
+// step back toward zero. |v| >= 2**23 and NaN have no fractional part and pass through; copysgn
+// preserves sign, so +/-0 and negatives are handled correctly.
+
 #pragma once
 
 #include <array>

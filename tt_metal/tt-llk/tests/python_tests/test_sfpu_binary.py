@@ -59,12 +59,8 @@ from helpers.utils import passed_test
         MathOperation.SfpuElwGe,
         MathOperation.SfpuElwEq,
         MathOperation.SfpuElwNe,
-        # Elementwise float max/min (calculate_binary_max_min) are intentionally NOT
-        # covered here. The default SFPLOADMACRO path returns the wrong operand on a
-        # subset of lanes for floats on both Blackhole (min) and Wormhole (max), so the
-        # golden compare fails. Tracked separately as an SFPLOADMACRO binary max/min
-        # float bug; the int32/uint32 max/min coverage below (SFPSWAP+setcc path,
-        # different kernel) is retained.
+        # Float max/min omitted: the SFPLOADMACRO path returns the wrong operand on some
+        # lanes (BH min, WH max) — tracked separately; int32/uint32 max/min below is kept.
     ],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
 )
@@ -187,10 +183,8 @@ def test_sfpu_binary_uint_max_min(
     formats,
     mathop,
 ):
-    # Exercises the IS_UNSIGNED path of calculate_binary_max_min_int32. The default
-    # UInt32 stimuli span the full [0, 2^32 - 2] range (default_spec_for_format), so
-    # roughly half the draws have the MSB set and reach the unsigned sign-fold compare;
-    # the golden compares true unsigned magnitudes, so the two must agree there.
+    # Exercises the IS_UNSIGNED path of calculate_binary_max_min_int32: the full-range
+    # UInt32 stimuli set the MSB ~half the time, hitting the unsigned sign-fold compare.
     sfpu_binary(
         formats,
         DestAccumulation.Yes,
