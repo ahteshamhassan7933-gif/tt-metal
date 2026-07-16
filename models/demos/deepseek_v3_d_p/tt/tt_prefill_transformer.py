@@ -149,6 +149,9 @@ class TtPrefillTransformer(LightweightModule):
         # instance builds the whole model unchanged.
         self.is_first_rank = is_first_rank
         self.is_last_rank = is_last_rank
+        # Global index of this rank's first layer (0 for single-rank) so on_layer_hidden reports GLOBAL
+        # layer indices to a tap consumer (e.g. the DFlash drafter matching target_layer_ids).
+        self.first_layer_idx = first_layer_idx
 
         if not state_dict and not (weight_cache_path and weight_cache_path.exists()):
             raise ValueError(
@@ -291,6 +294,7 @@ class TtPrefillTransformer(LightweightModule):
         read_profiler: bool = False,
         temperature: Union[float, list[float]] = 0.0,
         on_layer_complete: Optional[Callable[[int], None]] = None,
+        on_layer_hidden: Optional[Callable[[int, ttnn.Tensor], None]] = None,
         actual_start: Optional[int] = None,
         actual_end: Optional[int] = None,
         cache_user_id: int = 0,
@@ -368,6 +372,11 @@ class TtPrefillTransformer(LightweightModule):
                 padding_side=self.padding_side,
             )
             signpost(f"forward_layer_{i}_end")
+            if on_layer_hidden is not None:
+                # On-device, per-layer tap: hand this layer's output residual stream [1,1,seq/sp,H/tp]
+                # (GLOBAL index) to a consumer (e.g. the DFlash drafter). The consumer decides which layers
+                # to keep (only target layers) and where — stays on device (DRAM), no host copy here.
+                on_layer_hidden(self.first_layer_idx + i, h)
             if self.kv_only_last_layer and i == len(self.layers) - 1:
                 # Last layer was kv-only — KV cache filled, migration callback
                 # fired, no hidden state flowing forward. Skip norm + lm_head +
