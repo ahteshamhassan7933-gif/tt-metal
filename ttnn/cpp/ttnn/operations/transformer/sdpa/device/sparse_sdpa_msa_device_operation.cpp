@@ -9,7 +9,6 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/hal.hpp>
-#include <bit>
 
 namespace ttnn::prim {
 
@@ -168,29 +167,6 @@ SparseSDPAMsaOperation::tensor_return_value_t SparseSDPAMsaOperation::create_out
     return create_device_tensor(compute_output_specs(attrs, t), t.q.device());
 }
 
-ttsl::hash::hash_t SparseSDPAMsaOperation::compute_program_hash(
-    const SparseSDPAMsaParams& attrs, const SparseSDPAMsaInputs& t) {
-    // Hash compile-time choices. Interleaved K/V T and cache_batch_idx are patched at dispatch.
-    // Sharded K/V shapes stay hashed because accessor strides depend on them.
-    return tt::tt_metal::operation::hash_operation<SparseSDPAMsaOperation>(
-        std::bit_cast<uint32_t>(attrs.scale),
-        attrs.block_size,
-        attrs.compute_kernel_config,
-        t.q.logical_shape(),
-        t.q.dtype(),
-        t.k.dtype(),
-        t.k.memory_config(),
-        t.k.memory_config().is_sharded() ? t.k.logical_shape() : tt::tt_metal::Shape{},
-        t.v.dtype(),
-        t.v.memory_config(),
-        t.v.memory_config().is_sharded() ? t.v.logical_shape() : tt::tt_metal::Shape{},
-        t.v.logical_shape()[3],
-        attrs.has_indexed_kv_cache(),
-        attrs.causal_enabled(),
-        t.indices.logical_shape(),
-        t.indices.dtype());
-}
-
 uint32_t SparseSDPAMsaOperation::compute_chunk_start_local(
     const SparseSDPAMsaParams& attrs,
     const SparseSDPAMsaInputs& t,
@@ -322,19 +298,8 @@ Tensor sparse_sdpa_msa(
     using OperationType = ttnn::prim::SparseSDPAMsaOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
-            .scale = scale,
-            .block_size = block_size,
-            .compute_kernel_config = compute_kernel_config,
-            .cache_batch_idx = cache_batch_idx,
-            .chunk_start_idx = chunk_start_idx,
-            .cluster_axis = cluster_axis,
-        },
-        OperationType::tensor_args_t{
-            .q = q,
-            .k = k,
-            .v = v,
-            .indices = indices,
-        });
+            scale, block_size, compute_kernel_config, cache_batch_idx, chunk_start_idx, cluster_axis},
+        OperationType::tensor_args_t{q, k, v, indices});
 }
 
 }  // namespace ttnn::prim
