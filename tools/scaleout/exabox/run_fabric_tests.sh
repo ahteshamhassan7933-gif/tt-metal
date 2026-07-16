@@ -456,8 +456,13 @@ resolve_hosts_from_descriptors() {
         echo "$output"
         exit 1
     fi
+
+    # Parse the last non-empty line as JSON to tolerate benign stderr output (warnings, etc.).
+    local json_line
+    json_line="$(printf '%s\n' "$output" | awk 'NF{last=$0} END{print last}')"
+
     local ordered
-    ordered="$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["ordered_hosts"])')"
+    ordered="$(printf '%s\n' "$json_line" | python3 -c 'import json,sys; print(json.load(sys.stdin)["ordered_hosts"])')"
     if [[ -z "$ordered" ]]; then
         echo "Error: resolve_host_ring_order.py returned empty ordered_hosts"
         echo "$output"

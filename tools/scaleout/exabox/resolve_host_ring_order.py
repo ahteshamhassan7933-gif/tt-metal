@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -333,12 +332,12 @@ def _walk_ring(
                 f"in the requested subset; expected exactly 2 for a ring"
             )
 
-    start = next(iter(requested_hids))
+    start = min(requested_hids)
     visited = [start]
     visited_set = {start}
     current = start
     while len(visited) < len(requested_hids):
-        neighbors = sub_adj[current]
+        neighbors = sorted(sub_adj[current])
         unvisited = [n for n in neighbors if n not in visited_set]
         if not unvisited:
             break

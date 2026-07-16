@@ -7,9 +7,13 @@
 
 import json
 import os
+import sys
 import textwrap
 import unittest
 from pathlib import Path
+
+# Allow running from repo root without installing this directory as a package.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from resolve_host_ring_order import (
     _build_adjacency_from_cabling,
