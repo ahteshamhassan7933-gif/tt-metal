@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include <cstdint>
 
 using address_t = uint32_t;
@@ -22,7 +22,7 @@ constexpr uint32_t recv_cb_id = get_compile_time_arg_val(ct_after_src + 1);
 template <uint32_t stick_size_bytes>
 inline void zeroPad(uint32_t cb_output_id) {
     Noc noc;
-    CircularBuffer cb(cb_output_id);
+    DataflowBuffer cb(cb_output_id);
     noc.async_write_zeros(cb, stick_size_bytes);
     noc.write_zeros_l1_barrier();
 }
