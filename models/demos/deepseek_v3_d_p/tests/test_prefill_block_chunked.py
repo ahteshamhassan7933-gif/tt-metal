@@ -1151,13 +1151,15 @@ def run_chunked_block_glm_indexer(
     # Teacher-forced single layer -> expect high PCC (op accuracy, no cross-layer accumulation).
     assert out_pcc >= 0.98, f"teacher-forced block output PCC {out_pcc:.6f} < 0.98"
     assert min(idx_nope, idx_rope_pcc) >= 0.98, f"teacher-forced indexer-K PCC {min(idx_nope, idx_rope_pcc):.6f} < 0.98"
+    assert min(kv_nope, kv_pe) >= 0.98, f"teacher-forced KVPE PCC {min(kv_nope, kv_pe):.6f} < 0.98"
     logger.success(
-        f"glm teacher-forced L{layer_idx}: output={out_pcc:.4f} indexer-K min={min(idx_nope, idx_rope_pcc):.4f}"
+        f"glm teacher-forced L{layer_idx}: output={out_pcc:.4f} "
+        f"indexer-K min={min(idx_nope, idx_rope_pcc):.4f} KVPE min={min(kv_nope, kv_pe):.4f}"
     )
 
 
 @pytest.mark.parametrize("n_chunks", [11], ids=["chunks11"])
-@pytest.mark.parametrize("layer_idx", [6, 30, 62, 74], ids=lambda l: f"L{l}")
+@pytest.mark.parametrize("layer_idx", [2, 6, 30, 62, 74], ids=lambda l: f"L{l}")
 @pytest.mark.parametrize(
     "mesh_device, device_params, num_links, topology",
     [
