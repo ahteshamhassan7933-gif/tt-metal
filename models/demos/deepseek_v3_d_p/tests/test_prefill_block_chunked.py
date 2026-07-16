@@ -1012,7 +1012,7 @@ def run_chunked_block_glm_indexer(
     assert (sp, tp) == (8, 4), f"this test targets mesh-8x4, got {mesh_shape}"
     chunk_local = CHUNK // sp
     total_len = n_chunks * CHUNK
-    assert total_len <= SEQ_CACHE
+    assert total_len <= SEQ_CACHE, f"{n_chunks} chunks ({total_len}) exceed cache {SEQ_CACHE}"
     emb_dim = config.hidden_size
     kvpe_dim = config.qk_rope_head_dim + config.kv_lora_rank
     kv_lora = config.kv_lora_rank
