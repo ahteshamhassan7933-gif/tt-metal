@@ -76,7 +76,12 @@ TEST(MetalEnv, EnvQueriesMock) {
 }
 
 TEST(MetalEnv, ForkSafety) {
-    MetalEnv env;
+    // Use a mock env: forking with a physical MetalEnv open holds the UMD `CHIP_IN_USE_*_PCIe`
+    // robust mutex across the fork, which leaves the device lock in a bad state and deadlocks
+    // the next silicon test (github issues #50041, #50043). Mock envs never open the PCIe device,
+    // so they exercise the fork-safety bookkeeping (pthread_atfork prefork_check_all) without the
+    // device lock.
+    MetalEnv env{MetalEnvDescriptor(experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1).value())};
 
     pid_t pid = fork();
     ASSERT_NE(pid, -1) << "fork() failed";
@@ -94,7 +99,9 @@ TEST(MetalEnv, ForkSafety) {
 }
 
 TEST(MetalEnv, ForkSafetyMultipleEnvs) {
-    MetalEnv env_physical;
+    // Mock envs only (see ForkSafety): forking with a physical env open deadlocks the device lock.
+    auto mock_path_wh = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1).value();
+    MetalEnv env_wh{MetalEnvDescriptor(mock_path_wh)};
 
     auto mock_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2).value();
     MetalEnv env_mock{MetalEnvDescriptor(mock_path)};
@@ -113,7 +120,10 @@ TEST(MetalEnv, ForkSafetyMultipleEnvs) {
 }
 
 TEST(MetalEnv, ForkSafetyActiveEnv) {
-    MetalEnv env;
+    // Mock env only (see ForkSafety): forking with a physical env open deadlocks the device lock.
+    // This test validates the use_count bookkeeping (inherited by the child), which is independent
+    // of whether the underlying device is physical or mock.
+    MetalEnv env{MetalEnvDescriptor(experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1).value())};
     MetalEnvImpl& accessor = MetalEnvAccessor(env).impl();
 
     accessor.acquire();
