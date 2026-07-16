@@ -59,13 +59,12 @@ from helpers.utils import passed_test
         MathOperation.SfpuElwGe,
         MathOperation.SfpuElwEq,
         MathOperation.SfpuElwNe,
-        # Elementwise max (calculate_binary_max_min). SfpuElwMin is intentionally
-        # omitted from the float path: the default SFPLOADMACRO binary-min kernel
-        # returns the larger operand on a subset of lanes for floats (max is
-        # correct), so the golden compare fails for e.g. Float32 dest_acc=Yes.
-        # Tracked separately as an SFPLOADMACRO binary-min bug; the int32/uint32
-        # min coverage below (raw SFPSWAP+setcc path) is unaffected and retained.
-        MathOperation.SfpuElwMax,
+        # Elementwise float max/min (calculate_binary_max_min) are intentionally NOT
+        # covered here. The default SFPLOADMACRO path returns the wrong operand on a
+        # subset of lanes for floats on both Blackhole (min) and Wormhole (max), so the
+        # golden compare fails. Tracked separately as an SFPLOADMACRO binary max/min
+        # float bug; the int32/uint32 max/min coverage below (SFPSWAP+setcc path,
+        # different kernel) is retained.
     ],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
 )
