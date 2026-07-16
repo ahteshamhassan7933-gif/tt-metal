@@ -16,19 +16,17 @@ sfpi_inline void load_value_param_float(std::uint32_t value) { sfpi::vConstIntPr
 
 template <bool IS_MAX_OP>
 sfpi_inline void calculate_unary_max_min_float_body() {
-    // vConstIntPrgm0 holds the raw bits of the fp32 scalar loaded by load_value_param_float.
-    sfpi::vInt scalar_bits = sfpi::vConstIntPrgm0;
-    sfpi::vFloat scalar = sfpi::as<sfpi::vFloat>(scalar_bits);
-    sfpi::vFloat a = sfpi::dst_reg[0];
+    sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
+    TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
 
     if constexpr (IS_MAX_OP) {
-        v_if(scalar > a) { a = scalar; }
-        v_endif;
+        // L0 = max(L0, constant); this will only write to L0 since L12 is a constant register.
+        TTI_SFPSWAP(0, p_sfpu::LREG12, p_sfpu::LREG0, 9);  // mod1=9 means set VD=max and VC=min
     } else {
-        v_if(scalar < a) { a = scalar; }
-        v_endif;
+        // L0 = min(L0, constant); this will only write to L0 since L12 is a constant register.
+        TTI_SFPSWAP(0, p_sfpu::LREG12, p_sfpu::LREG0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
     }
-    sfpi::dst_reg[0] = a;
+    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
 }
 
 template <bool IS_MAX_OP = true, bool APPROXIMATION_MODE, int ITERATIONS = 8>

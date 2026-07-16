@@ -3,16 +3,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Truncate toward zero purely in sfpi: reuse _round_even_'s 2**23 trick to round |v|, then
-// step back toward zero. |v| >= 2**23 and NaN have no fractional part and pass through; copysgn
-// preserves sign, so +/-0 and negatives are handled correctly.
-
 #pragma once
 
 #include <array>
+#include <climits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_isinf_isnan.h"
 #include "sfpi.h"
 
 namespace ckernel
@@ -20,67 +18,59 @@ namespace ckernel
 namespace sfpu
 {
 
-// Truncate toward zero, purely in sfpi. Mirror _round_even_'s 2**23 exponent trick to
-// round |v| to the nearest integer, then step back toward zero so |result| <= |v|. Every
-// fp32 with |v| < 2**23 is covered exactly (unlike an int16/int32 round-trip, which caps
-// the representable magnitude and silently passes non-integers back unchanged). Values with
-// |v| >= 2**23 (including +/-inf) already have no fractional part, and NaN (exp == 128)
-// lands in the same pass-through branch, so both are returned unchanged; copysgn preserves
-// the sign of +/-0 and negative results.
-sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat v)
+// #41922: CONSTRUCTION ZONE
+// Implemented:Standard calling API, old bodies
+// ToDo: use sfpi API
+
+// compute truncate to zero
+sfpi_inline sfpi::vFloat _trunc_body_(sfpi::vFloat val)
 {
-    sfpi::vFloat mag = sfpi::setsgn(v, 0); // |v|
+    sfpi::l_reg[sfpi::LRegs::LReg0] = val;
+    // set L3=23.  TODO: this could be stored in a constant register, but use by rdiv prevents this for now.
+    TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_SHORT, 23);
+    // mask = 0x8000_0000
+    TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x8000);
+    // disable lanes where exp < 0
+    TTI_SFPEXEXP(0, p_sfpu::LREG0, p_sfpu::LREG2, sfpi::SFPEXEXP_MOD1_SET_CC_SGN_EXP | sfpi::SFPEXEXP_MOD1_SET_CC_COMP_EXP);
+    // mask = 0xffff_ffff
+    TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_SHORT, 0xffff);
+    // exp = 23 - exp
+    TTI_SFPIADD(0, p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_GTE0);
+    // mask <<= exp
+    TTI_SFPSHFT2(p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG1, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
+    // reset lanes
+    TTI_SFPENCC(0, 0, 0, 0);
+    // apply mask
+    TTI_SFPAND(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
 
-    // For all 0 <= x < 2**23, (x + 2**23) - 2**23 rounds x to the nearest integer.
-    sfpi::vFloat tmp = mag;
-    tmp += 0x1.p23f;
-    sfpi::vInt exp = sfpi::exexp(v);
-    tmp += -0x1.p23f;
+    sfpi::l_reg[sfpi::LRegs::LReg2].in_use();
+    sfpi::l_reg[sfpi::LRegs::LReg3].in_use();
 
-    // Round-to-nearest may overshoot the magnitude; step back down toward zero.
-    v_if (tmp > mag)
-    {
-        tmp = tmp - 1.0f;
-    }
-    v_endif;
-
-    // |v| >= 2**23 (incl. +/-inf) and NaN have no fractional part -> pass through unchanged.
-    sfpi::vFloat result = v;
-    v_if (exp < 23)
-    {
-        result = sfpi::copysgn(tmp, v);
-    }
-    v_endif;
-
-    return result;
+    return sfpi::l_reg[sfpi::LRegs::LReg1];
 }
 
-// Floor: round toward -inf. Equal to trunc for non-negative inputs; for negative
-// non-integers trunc rounds up (toward zero), so subtract one.
-sfpi_inline sfpi::vFloat _floor_body_(sfpi::vFloat v)
+// compute floor
+sfpi_inline sfpi::vFloat _floor_body_(sfpi::vFloat val)
 {
-    sfpi::vFloat t      = _trunc_body_(v);
-    sfpi::vFloat result = t;
-    v_if (t > v)
-    {
-        result = t - 1;
-    }
-    v_endif;
-    return result;
+    sfpi::l_reg[sfpi::LRegs::LReg1] = _trunc_body_(val);
+    // if v>u, set v=v-1.
+    TTI_SFPGT(0, p_sfpu::LREG0, p_sfpu::LREG1, 1); // SFPGT_MOD1_SET_CC
+    TTI_SFPMAD(p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG1, 0);
+    TTI_SFPENCC(0, 0, 0, 0);
+
+    return sfpi::l_reg[sfpi::LRegs::LReg1];
 }
 
-// Ceil: round toward +inf. Equal to trunc for non-positive inputs; for positive
-// non-integers trunc rounds down (toward zero), so add one.
-sfpi_inline sfpi::vFloat _ceil_body_(sfpi::vFloat v)
+// computes ceil
+sfpi_inline sfpi::vFloat _ceil_body_(sfpi::vFloat val)
 {
-    sfpi::vFloat t      = _trunc_body_(v);
-    sfpi::vFloat result = t;
-    v_if (t < v)
-    {
-        result = t + 1;
-    }
-    v_endif;
-    return result;
+    sfpi::l_reg[sfpi::LRegs::LReg1] = _trunc_body_(val);
+    // if v<u, set v=v+1.
+    TTI_SFPGT(0, p_sfpu::LREG1, p_sfpu::LREG0, 1); // SFPGT_MOD1_SET_CC
+    TTI_SFPMAD(p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+    TTI_SFPENCC(0, 0, 0, 0);
+
+    return sfpi::l_reg[sfpi::LRegs::LReg1];
 }
 
 inline constexpr std::array<float, 84> PRECOMPUTED_POW10_TABLE = {
