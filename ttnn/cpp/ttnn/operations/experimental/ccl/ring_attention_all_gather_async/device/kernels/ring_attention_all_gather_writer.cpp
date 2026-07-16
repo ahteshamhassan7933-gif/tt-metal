@@ -13,6 +13,7 @@
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
+#include "tools/profiler/kernel_profiler.hpp"
 #include <cstdint>
 #include <utility>
 
@@ -39,9 +40,19 @@ constexpr uint32_t num_inputs = get_compile_time_arg_val(12);
 constexpr bool direction = get_compile_time_arg_val(13);  // 1 is forward, 0 is backward
 constexpr uint32_t unicast_route_arg0 = get_compile_time_arg_val(14);
 constexpr uint32_t unicast_route_arg1 = get_compile_time_arg_val(15);
+constexpr bool one_hop_only = get_compile_time_arg_val(16) == 1;
+constexpr bool compact_output = get_compile_time_arg_val(17) == 1;
+constexpr uint32_t compact_input_start_Ht_compile [[maybe_unused]] = get_compile_time_arg_val(18);
+constexpr uint32_t compact_output_start_Ht = get_compile_time_arg_val(19);
+constexpr bool derive_aligned_compact_input_start = get_compile_time_arg_val(20) == 1;
+constexpr uint32_t directional_input_count_Ht = get_compile_time_arg_val(21);
 
 void kernel_main() {
-    constexpr uint32_t page_size_base_idx = 16;
+    // Firmware and the kernel wrapper reserve the guaranteed main-scope slots.
+    // Keep the operation interval in the ordinary stream so both endpoints survive.
+    DeviceZoneScopedN("RJ_GATHER_WRITER");
+
+    constexpr uint32_t page_size_base_idx = 22;
     constexpr auto outputs_args = make_tensor_accessor_args_tuple<num_inputs, page_size_base_idx + num_inputs>();
 
     ///////////////////////////////////////////////////
@@ -61,6 +72,7 @@ void kernel_main() {
     std::array<uint32_t, num_inputs> input_batch_head_count;
     std::array<uint32_t, num_inputs> input_tile_id_start;
     std::array<uint32_t, num_inputs> input_tile_id_end;
+    std::array<uint32_t, num_inputs> compact_input_start_Ht;
 
     for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
         input_tensor_Wt[input_idx] = get_arg_val<uint32_t>(arg_idx++);
@@ -80,6 +92,20 @@ void kernel_main() {
         if (valid_pages < input_tile_id_end[input_idx]) {
             input_tile_id_end[input_idx] = valid_pages;
         }
+        compact_input_start_Ht[input_idx] = compact_input_start_Ht_compile;
+        if constexpr (derive_aligned_compact_input_start && directional_input_count_Ht > 0) {
+            const uint32_t directional_page_count = directional_input_count_Ht * input_tensor_Wt[input_idx];
+            compact_input_start_Ht[input_idx] =
+                (input_tile_id_start[input_idx] / directional_page_count) * directional_input_count_Ht;
+        }
+    }
+
+    uint32_t source_payload_bytes = 0;
+    for (uint32_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
+        const uint32_t page_count = input_tile_id_end[input_idx] > input_tile_id_start[input_idx]
+                                        ? input_tile_id_end[input_idx] - input_tile_id_start[input_idx]
+                                        : 0;
+        source_payload_bytes += page_count * input_batch_head_count[input_idx] * output_page_size;
     }
 
     auto outputs_tuple = make_tensor_accessor_tuple(outputs_args, arg_idx);
@@ -123,6 +149,8 @@ void kernel_main() {
                                                    : nullptr;
     constexpr uint32_t num_targets_in_direction =
         direction == 1 ? num_targets_backward_direction : num_targets_forward_direction;
+    const uint64_t out_ready_sem_noc_addr_in_pkt =
+        safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, out_ready_sem, 0);
 
     uint32_t slice_writes = 0;
 
@@ -147,6 +175,14 @@ void kernel_main() {
         } else {
             tile_id_start = my_chip_id * input_tensor_Ht[input_idx] * input_tensor_Wt[input_idx];
         }
+        if constexpr (compact_output) {
+            const uint32_t relative_start_page =
+                input_tile_id_start[input_idx] - compact_input_start_Ht[input_idx] * input_tensor_Wt[input_idx];
+            tile_id_start = 0;
+            pages_read_in_row = relative_start_page % input_tensor_Wt[input_idx];
+            row_offset = (compact_output_start_Ht + relative_start_page / input_tensor_Wt[input_idx]) *
+                         output_tensor_Wt[input_idx];
+        }
 
         for (uint32_t bh_idx = 0; bh_idx < input_batch_head_count[input_idx]; bh_idx++) {
             while (tiles_read < tiles_to_read) {
@@ -166,16 +202,47 @@ void kernel_main() {
 
                 if (num_pages_to_read == 2) {
                     uint32_t second_tile_id = tile_id_start + row_offset + pages_read_in_row;
+                    const bool is_last_source_packet = input_idx + 1 == num_inputs &&
+                                                       bh_idx + 1 == input_batch_head_count[input_idx] &&
+                                                       tiles_read + num_pages_to_read >= tiles_to_read;
 
                     if constexpr (num_targets_in_direction) {
-                        scatter_fabric_write_unidir(
-                            tile_id,
-                            second_tile_id,
-                            output_addrgens[input_idx],
-                            pkt_hdr,
-                            *fabric_direction_connection,
-                            l1_read_addr,
-                            output_page_size);
+                        if constexpr (one_hop_only) {
+                            if (is_last_source_packet) {
+                                const uint64_t first_noc_addr = output_addrgens[input_idx].get_noc_addr(tile_id);
+                                const uint64_t second_noc_addr =
+                                    output_addrgens[input_idx].get_noc_addr(second_tile_id);
+                                pkt_hdr->to_noc_fused_unicast_scatter_write_atomic_inc(
+                                    tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader{
+                                        {first_noc_addr, second_noc_addr},
+                                        out_ready_sem_noc_addr_in_pkt,
+                                        {static_cast<uint16_t>(output_page_size)},
+                                        1,
+                                        true},
+                                    output_page_size * 2);
+                                perform_payload_send(
+                                    *fabric_direction_connection, l1_read_addr, output_page_size * 2, pkt_hdr);
+                                noc_async_writes_flushed();
+                            } else {
+                                scatter_fabric_write_unidir(
+                                    tile_id,
+                                    second_tile_id,
+                                    output_addrgens[input_idx],
+                                    pkt_hdr,
+                                    *fabric_direction_connection,
+                                    l1_read_addr,
+                                    output_page_size);
+                            }
+                        } else {
+                            scatter_fabric_write_unidir(
+                                tile_id,
+                                second_tile_id,
+                                output_addrgens[input_idx],
+                                pkt_hdr,
+                                *fabric_direction_connection,
+                                l1_read_addr,
+                                output_page_size);
+                        }
                     }
 
                     pages_read_in_row++;
@@ -187,14 +254,39 @@ void kernel_main() {
                     ASSERT(num_pages_to_read == 1);
 
                     if constexpr (num_targets_in_direction) {
-                        // Has valid targets to send to
-                        fabric_write_unidir(
-                            tile_id,
-                            output_addrgens[input_idx],
-                            pkt_hdr,
-                            *fabric_direction_connection,
-                            l1_read_addr,
-                            output_page_size);
+                        const bool is_last_source_packet = input_idx + 1 == num_inputs &&
+                                                           bh_idx + 1 == input_batch_head_count[input_idx] &&
+                                                           tiles_read + num_pages_to_read >= tiles_to_read;
+                        if constexpr (one_hop_only) {
+                            if (is_last_source_packet) {
+                                tt::tt_fabric::linear::to_noc_fused_unicast_write_atomic_inc(
+                                    output_page_size,
+                                    pkt_hdr,
+                                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
+                                        out_ready_sem_noc_addr_in_pkt, 1, true},
+                                    tile_id,
+                                    output_addrgens[input_idx]);
+                                perform_payload_send(
+                                    *fabric_direction_connection, l1_read_addr, output_page_size, pkt_hdr);
+                                noc_async_writes_flushed();
+                            } else {
+                                fabric_write_unidir(
+                                    tile_id,
+                                    output_addrgens[input_idx],
+                                    pkt_hdr,
+                                    *fabric_direction_connection,
+                                    l1_read_addr,
+                                    output_page_size);
+                            }
+                        } else {
+                            fabric_write_unidir(
+                                tile_id,
+                                output_addrgens[input_idx],
+                                pkt_hdr,
+                                *fabric_direction_connection,
+                                l1_read_addr,
+                                output_page_size);
+                        }
                     }
                 }
 
@@ -206,6 +298,13 @@ void kernel_main() {
             tiles_to_read = input_tile_id_end[input_idx];
             pages_read_in_row = input_tile_id_start[input_idx] % input_tensor_Wt[input_idx];
             row_offset = (input_tile_id_start[input_idx] / input_tensor_Wt[input_idx]) * output_tensor_Wt[input_idx];
+            if constexpr (compact_output) {
+                const uint32_t relative_start_page =
+                    input_tile_id_start[input_idx] - compact_input_start_Ht[input_idx] * input_tensor_Wt[input_idx];
+                pages_read_in_row = relative_start_page % input_tensor_Wt[input_idx];
+                row_offset = (compact_output_start_Ht + relative_start_page / input_tensor_Wt[input_idx]) *
+                             output_tensor_Wt[input_idx];
+            }
         }
     }
 
@@ -222,17 +321,14 @@ void kernel_main() {
     }
 
     // 2. unicast output ready semaphore
-    uint64_t out_ready_sem_noc_addr_in_pkt =
-        safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, out_ready_sem, 0);
     auto* pkt_hdr_sem_inc = reinterpret_cast<PACKET_HEADER_TYPE*>(packet_header_buffer_seminc);
-    pkt_hdr_sem_inc->to_noc_unicast_atomic_inc(
-        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
-            out_ready_sem_noc_addr_in_pkt, static_cast<uint32_t>(1)});  // increment 1
+    pkt_hdr_sem_inc->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
+        out_ready_sem_noc_addr_in_pkt, static_cast<uint32_t>(1)});  // increment 1
 
     // Write the unicast packet. num_hops=1 is correct under both topologies: 1D ring-AG always
     // targets the immediate neighbor; 2D ignores num_hops (HybridMesh::to_chip_unicast is a no-op
     // and route_info carries the 2D destination).
-    if constexpr (num_targets_in_direction) {
+    if constexpr (num_targets_in_direction && !one_hop_only) {
         fabric_direction_connection->wait_for_empty_write_slot();
         ccl_routing_utils::fabric_set_line_unicast_route(pkt_hdr_sem_inc, unicast_route_info);
         fabric_direction_connection->send_payload_flush_blocking_from_address(
@@ -240,7 +336,11 @@ void kernel_main() {
     }
 
     uint32_t writes_expected = 0;
-    if constexpr (topology == Topology::Linear) {
+    if constexpr (one_hop_only) {
+        // Directional halo payloads terminate at their immediate logical
+        // neighbor; there is no all-gather forwarding phase.
+        writes_expected = 0;
+    } else if constexpr (topology == Topology::Linear) {
         if constexpr (direction == 1 && num_targets_backward_direction) {
             writes_expected = num_targets_forward_direction;
         } else if constexpr (direction == 0 && num_targets_forward_direction) {
@@ -356,4 +456,6 @@ void kernel_main() {
     noc_obj.async_write_barrier();
 
     fabric_connection.close();
+    constexpr uint32_t sends_local_payload = num_targets_in_direction > 0 ? 1 : 0;
+    DeviceTimestampedData("RJ_GATHER_FABRIC_BYTES", source_payload_bytes * (sends_local_payload + writes_expected));
 }

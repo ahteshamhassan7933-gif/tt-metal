@@ -86,3 +86,30 @@ FORCE_INLINE GlobalQIndex decompose_global_q_index(uint32_t idx, uint32_t num_q_
         /*q_chunk=*/remapped % num_q_chunks,
     };
 }
+
+/**
+ * Decompose Q work scheduled in group-major order.
+ *
+ * The ordinary flat order is (batch, head, q_chunk).  Sliding GQA K/V
+ * retention instead uses (batch, q_chunk, head), which makes all query heads
+ * sharing one K/V head consecutive on a core.  Zigzag is deliberately absent:
+ * this order is used only by the direct causal sliding work plan.
+ */
+FORCE_INLINE GlobalQIndex decompose_group_major_q_index(uint32_t idx, uint32_t num_q_chunks, uint32_t NQH) {
+    const uint32_t group = idx / NQH;
+    return {
+        /*nb=*/group / num_q_chunks,
+        /*nq=*/idx % NQH,
+        /*q_chunk=*/group % num_q_chunks,
+    };
+}
+
+template <bool group_major>
+FORCE_INLINE GlobalQIndex
+decompose_scheduled_q_index(uint32_t idx, uint32_t num_q_chunks, uint32_t NQH, bool use_zigzag) {
+    if constexpr (group_major) {
+        return decompose_group_major_q_index(idx, num_q_chunks, NQH);
+    } else {
+        return decompose_global_q_index(idx, num_q_chunks, NQH, use_zigzag);
+    }
+}

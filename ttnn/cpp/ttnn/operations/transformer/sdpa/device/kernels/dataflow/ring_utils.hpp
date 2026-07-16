@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../../ring_id_sequencer.hpp"
+#include "../../sliding_halo_layout.hpp"
 
 #include <cstdint>
 
@@ -39,4 +40,52 @@ struct KCausalStraddleInfo {
 inline bool is_last_active_ring_iter(uint32_t active_ring_iter_mask, uint32_t ring_iter) {
     constexpr uint32_t uint32_bits = 32;
     return (ring_iter + 1 >= uint32_bits) || ((active_ring_iter_mask >> (ring_iter + 1)) == 0);
+}
+
+// Balanced storage places natural coarse chunks [device, 2*ring_size-1-device]
+// in the first and second halves of each local sequence shard.
+inline uint32_t balanced_ring_global_tile(
+    uint32_t local_tile, uint32_t device, uint32_t local_padded_Nt, uint32_t ring_size) {
+    return ttnn::operations::transformer::sdpa::ring_joint::balanced_global_tile(
+        local_tile, device, local_padded_Nt, ring_size);
+}
+
+template <
+    uint32_t sliding_window_size,
+    uint32_t tile_height,
+    uint32_t local_padded_nt,
+    uint32_t k_chunk_tiles,
+    uint32_t ring_size>
+inline uint32_t sliding_kv_source_count(uint32_t ring_index) {
+    constexpr auto layout = ttnn::operations::transformer::sdpa::ring_joint::build_sliding_halo_layout(
+        local_padded_nt, k_chunk_tiles, sliding_window_size, tile_height, ring_size);
+    return layout.kv_source_count(ring_index);
+}
+
+template <
+    uint32_t sliding_window_size,
+    uint32_t tile_height,
+    uint32_t local_padded_nt,
+    uint32_t k_chunk_tiles,
+    uint32_t ring_size>
+inline uint32_t sliding_kv_source_ring_id(uint32_t ring_index, uint32_t source_index) {
+    constexpr auto layout = ttnn::operations::transformer::sdpa::ring_joint::build_sliding_halo_layout(
+        local_padded_nt, k_chunk_tiles, sliding_window_size, tile_height, ring_size);
+    return layout.kv_source_ring_id(ring_index, source_index);
+}
+
+template <uint32_t sliding_window_size, uint32_t tile_height>
+inline bool balanced_ring_k_chunk_intersects_causal_window(
+    uint32_t q_local_start,
+    uint32_t q_chunk_tiles,
+    uint32_t q_device,
+    uint32_t k_local_start,
+    uint32_t k_chunk_tiles,
+    uint32_t k_device,
+    uint32_t local_padded_Nt,
+    uint32_t ring_size) {
+    static_assert(sliding_window_size > 0);
+    const auto plan = ttnn::operations::transformer::sdpa::ring_joint::build_sliding_q_work_plan(
+        q_local_start, q_chunk_tiles, q_device, local_padded_Nt, ring_size, sliding_window_size, tile_height);
+    return plan.k_chunk_intersects(k_local_start, k_chunk_tiles, k_device, local_padded_Nt, ring_size);
 }

@@ -35,11 +35,22 @@ struct RingSDPAOpReceiver {
         initialized = true;
     }
 
-    uint32_t get_next_ring_id_and_sync() {
+    uint32_t get_next_ring_id_and_sync(bool synchronize = true, bool consume_signal = false) {
         ASSERT(initialized);
         return seq.get_next_ring_id([&](uint32_t dir, uint32_t val) {
-            if (this->wait_for_op_signal) {
-                Semaphore<>(this->signal_op_semaphore_ids[dir]).wait_min(val);
+            if (this->wait_for_op_signal && synchronize) {
+                auto signal = Semaphore<>(this->signal_op_semaphore_ids[dir]);
+                if (consume_signal) {
+                    // Direction 0's first remote threshold includes the writer's local-slice token.
+                    // Consume it together with that first remote token; every other remote step
+                    // contributes exactly one token. Direction 1 has no local-token offset.
+                    const uint32_t tokens = dir == 0 ? (val == 2 ? 2 : (val > 2 ? 1 : 0)) : (val > 0 ? 1 : 0);
+                    if (tokens > 0) {
+                        signal.down(tokens);
+                    }
+                } else {
+                    signal.wait_min(val);
+                }
             }
         });
     }

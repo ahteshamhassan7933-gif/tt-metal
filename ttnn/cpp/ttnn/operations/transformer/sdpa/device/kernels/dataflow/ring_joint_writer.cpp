@@ -9,8 +9,14 @@
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "tools/profiler/kernel_profiler.hpp"
 #include "dataflow_common.hpp"
 #include "fused_op_receiver.hpp"
+#include "ring_utils.hpp"
+
+#ifndef SLIDING_GQA_SAME_CORE
+#define SLIDING_GQA_SAME_CORE 0
+#endif
 
 // Eager-path reader: reads the previous ring iteration's normalized output and LSE from DRAM.
 // Used by the non-streaming (old sdpa_ring) path for sigmoid-based inter-iteration merging.
@@ -137,6 +143,8 @@ void issue_restore_reads(
     const uint32_t cb_sum_in,
     const uint32_t tile_bytes,
     const uint32_t stats_tile_bytes) {
+    DeviceZoneScopedSumN1("RJ_ACC_RESTORE");
+
     // All accumulator tiles are valid (we wrote them) — bypass issue_reads' bound/valid_rows
     // compute and the zero-fill stub; dispatch directly to issue_block_reads. Decouples
     // restore from ring_id, enabling cross-ring prefetch.
@@ -240,6 +248,8 @@ void save_accumulators_with_trid(
     const uint32_t stats_tile_bytes,
     const uint32_t sbh,
     const uint32_t save_trid) {
+    DeviceZoneScopedSumN2("RJ_ACC_SAVE");
+
     // Each write is tagged per-call with save_trid (no sticky-set state needed). The matching
     // noc.async_write_barrier<NocOptions::TXN_ID>({.trid=save_trid}) downstream waits exactly
     // for these writes — no risk of trid leaking to unrelated writes since the tag is local
@@ -392,6 +402,17 @@ inline uint32_t get_end_seq_tile(const QChunkInfo& qi, uint32_t ring_id, uint32_
 }
 
 void kernel_main() {
+    DeviceZoneScopedMainN("RJ_SDPA_WRITER");
+
+#if defined(PROFILE_KERNEL)
+    uint32_t output_write_work_items = 0;
+    uint32_t output_write_tiles = 0;
+    uint32_t accumulator_restore_work_items = 0;
+    uint32_t accumulator_restore_bytes = 0;
+    uint32_t accumulator_save_work_items = 0;
+    uint32_t accumulator_save_bytes = 0;
+#endif
+
     constexpr uint32_t B = get_compile_time_arg_val(0);
     constexpr uint32_t NH = get_compile_time_arg_val(1);
     constexpr uint32_t NHK = get_compile_time_arg_val(2);
@@ -430,17 +451,19 @@ void kernel_main() {
     constexpr uint32_t active_ring_iter_mask_compile [[maybe_unused]] = get_compile_time_arg_val(31);
     constexpr uint32_t last_active_ring_iter_compile [[maybe_unused]] = get_compile_time_arg_val(32);
     constexpr uint32_t single_valid_kv_chunk_mask_compile [[maybe_unused]] = get_compile_time_arg_val(33);
+    constexpr uint32_t sliding_window_size = get_compile_time_arg_val(34);
+    constexpr bool sliding_gqa_same_core = SLIDING_GQA_SAME_CORE != 0;
     // Diagonal-mask tile slot is shared by the kernel's is_causal path and the chunked-prefill
     // path. The program factory masks kernel_is_causal off when chunked is on, so only one of
     // the two paths drives the stamp per program — but they share the CB slot layout.
-    constexpr bool diag_tile_enabled = (is_causal == 1) || chunked_enabled;
+    constexpr bool diag_tile_enabled = ((is_causal == 1) || chunked_enabled) && sliding_window_size == 0;
 
     // Joint-path compile-time gating. When zero, joint Q/K branches are statically dead
     // and dropped by the compiler, eliminating runtime ternaries and the joint_out_generator.
     constexpr bool has_joint_q = num_joint_q_chunks > 0;
     constexpr bool has_joint_k = num_joint_k_chunks > 0;
 
-    constexpr auto out_args = TensorAccessorArgs<34>();
+    constexpr auto out_args = TensorAccessorArgs<35>();
     constexpr auto joint_out_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr auto stats_args = TensorAccessorArgs<joint_out_args.next_compile_time_args_offset()>();
 
@@ -508,10 +531,15 @@ void kernel_main() {
     constexpr bool local_n_has_padding = kv_local_padded_Nt % Sk_chunk_t != 0;
     constexpr bool global_n_has_padding = logical_n % (Sk_chunk_t * tt::constants::TILE_HEIGHT) != 0;
     constexpr bool joint_has_padding = L > 0 && L % (Sk_chunk_t * tt::constants::TILE_HEIGHT) != 0;
-    constexpr bool needs_lightweight_mask =
-        (local_n_has_padding || global_n_has_padding || joint_has_padding) || diag_tile_enabled;
+    constexpr bool needs_lightweight_mask = (local_n_has_padding || global_n_has_padding || joint_has_padding) ||
+                                            diag_tile_enabled || sliding_window_size > 0;
     if constexpr (needs_lightweight_mask) {
-        generate_lightweight_mask_tiles<global_n_partial_col, joint_l_partial_col, cb_mask_in, diag_tile_enabled>(noc);
+        generate_lightweight_mask_tiles<
+            global_n_partial_col,
+            joint_l_partial_col,
+            cb_mask_in,
+            (is_causal == 1) || chunked_enabled,
+            sliding_window_size>(noc);
     }
 
     uint32_t ring_index = fused_op_receiver.seq.ring_index;
@@ -529,11 +557,14 @@ void kernel_main() {
 
     // Track non-skipped iters so the first active iter starts with fresh accumulators (matches compute).
     bool seen_active_iter = false;
-    for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
-        uint32_t ring_id = fused_op_receiver.get_next_ring_id_and_sync();
+    constexpr uint32_t sdpa_ring_iterations = sliding_window_size > 0 ? 1 : ring_size;
+    for (uint32_t ring_iter = 0; ring_iter < sdpa_ring_iterations; ++ring_iter) {
+        // Sliding compute consumes all local/halo source ranges in one logical pass, so the
+        // writer sees exactly one final output per Q and never enters deferred staging.
+        uint32_t ring_id = sliding_window_size > 0 ? ring_index : fused_op_receiver.get_next_ring_id_and_sync();
         // Host precomputes which ring iterations have useful SDPA work; sync/ring-id sequencing
         // still advances above so writer stays aligned with reader, compute, and all-gather.
-        if (((active_ring_iter_mask >> ring_iter) & 1u) == 0) {
+        if (sliding_window_size == 0 && ((active_ring_iter_mask >> ring_iter) & 1u) == 0) {
             continue;
         }
         const bool do_joint_kv = ring_id == ring_size - 1;
@@ -592,11 +623,50 @@ void kernel_main() {
 
         // Deferred normalization is always paired with streaming compute.
         constexpr bool use_deferred_norm = use_streaming_compute;
-        if constexpr (use_deferred_norm) {
+
+        if constexpr (sliding_window_size > 0) {
+            // Sliding compute consumes every local/halo source for a Q in one pass. There is
+            // therefore no intermediate state to restore or save: wait for the final result,
+            // write it once, and advance directly to the next assigned Q.
+            const bool single_q_chunk = (global_q_end - global_q_start == 1);
+            for (uint32_t q_index = 0; q_index + global_q_start < global_q_end; ++q_index) {
+                const auto decoded_q = decompose_scheduled_q_index<sliding_gqa_same_core>(
+                    global_q_start + q_index, num_q_chunks, NH, use_zigzag_balancing);
+                const uint32_t nb = decoded_q.nb;
+                const uint32_t nq = decoded_q.nq;
+                const uint32_t q_chunk = decoded_q.q_chunk;
+                const auto qi = get_q_chunk_info<has_joint_q>(
+                    q_chunk, nb, nq, num_local_q_chunks, Sq_chunk_t, vDHt, Lt, q_local_padded_Nt);
+                const uint32_t end_seq_tile = get_end_seq_tile<has_joint_q>(qi, ring_id, Lt, q_local_padded_Nt);
+
+                if (!single_q_chunk) {
+                    CircularBuffer cb_sig(cb_signal);
+                    cb_sig.wait_front(1);
+                    cb_sig.pop_front(1);
+                }
+
+                const auto& gen = [&]() -> const auto& {
+                    if constexpr (has_joint_q) {
+                        if (qi.is_joint_q) {
+                            return joint_out_generator;
+                        }
+                    }
+                    return out_generator;
+                }();
+                write_block_row_grouped_trid<output_has_no_padding>(
+                    noc, gen, qi.out_slice, end_seq_tile, cb_out, tile_bytes, out_subblock_h, /*flush_trid=*/0);
+#if defined(PROFILE_KERNEL)
+                output_write_work_items++;
+                output_write_tiles += Sq_chunk_t * vDHt;
+#endif
+            }
+            noc.async_write_barrier();
+        } else if constexpr (use_deferred_norm) {
             // Deferred norm: accumulates across ring iterations with exponential rescaling.
             // Single Q-chunk: accumulators persist in L1, write final output on last ring_iter.
             // Multi Q-chunk: raw accumulators round-trip through DRAM between ring iterations.
-            const bool is_last_ring_iter = is_last_active_ring_iter(active_ring_iter_mask, ring_iter);
+            const bool is_last_ring_iter =
+                sliding_window_size > 0 || is_last_active_ring_iter(active_ring_iter_mask, ring_iter);
             const bool single_q_chunk = (global_q_end - global_q_start == 1);
             constexpr uint32_t sum_offset = q_local_padded_Nt + Lt;
             constexpr uint32_t out_num_tiles = Sq_chunk_t * vDHt;
@@ -619,10 +689,11 @@ void kernel_main() {
                 if (barrier_first) {
                     noc.async_write_barrier<NocOptions::TXN_ID>({.trid = pf_trid});
                 }
-                const uint32_t gq = remap_q_index(global_q_start + pf_q_index, num_q_chunks, use_zigzag_balancing);
-                const uint32_t nb_pf = gq / (NH * num_q_chunks);
-                const uint32_t nq_pf = (gq % (NH * num_q_chunks)) / num_q_chunks;
-                const uint32_t qc_pf = gq % num_q_chunks;
+                const auto decoded_q = decompose_scheduled_q_index<sliding_gqa_same_core>(
+                    global_q_start + pf_q_index, num_q_chunks, NH, use_zigzag_balancing);
+                const uint32_t nb_pf = decoded_q.nb;
+                const uint32_t nq_pf = decoded_q.nq;
+                const uint32_t qc_pf = decoded_q.q_chunk;
                 const auto qi_pf = get_q_chunk_info<has_joint_q>(
                     qc_pf, nb_pf, nq_pf, num_local_q_chunks, Sq_chunk_t, vDHt, Lt, q_local_padded_Nt);
                 const auto& gen_pf = [&]() -> const auto& {
@@ -650,6 +721,10 @@ void kernel_main() {
                     cb_sum_in,
                     tile_bytes,
                     stats_tile_bytes);
+#if defined(PROFILE_KERNEL)
+                accumulator_restore_work_items++;
+                accumulator_restore_bytes += Sq_chunk_t * (vDHt * tile_bytes + 2 * stats_tile_bytes);
+#endif
             };
 
             // Intra-ring prefetch: bounds-check next_q_index, then dispatch with the per-TRID
@@ -698,17 +773,74 @@ void kernel_main() {
                     stats_tile_bytes,
                     out_subblock_h,
                     deferred.trid);
+#if defined(PROFILE_KERNEL)
+                accumulator_save_work_items++;
+                accumulator_save_bytes += Sq_chunk_t * (vDHt * tile_bytes + 2 * stats_tile_bytes);
+#endif
                 deferred.pending = false;
             };
 
             for (uint32_t q_index = 0; q_index + global_q_start < global_q_end; ++q_index) {
-                uint32_t global_q_chunk = remap_q_index(global_q_start + q_index, num_q_chunks, use_zigzag_balancing);
+                const auto decoded_q = decompose_scheduled_q_index<sliding_gqa_same_core>(
+                    global_q_start + q_index, num_q_chunks, NH, use_zigzag_balancing);
+                const uint32_t nb = decoded_q.nb;
+                const uint32_t nq = decoded_q.nq;
+                const uint32_t q_chunk = decoded_q.q_chunk;
 
-                const uint32_t nb = global_q_chunk / (NH * num_q_chunks);
-                const uint32_t nq = (global_q_chunk % (NH * num_q_chunks)) / num_q_chunks;
-                const uint32_t q_chunk = global_q_chunk % num_q_chunks;
-
-                const bool balanced_skip_q = q_chunk < half_sequence && is_balanced && ring_index < ring_id;
+                const bool balanced_skip_q =
+                    sliding_window_size == 0 && q_chunk < half_sequence && is_balanced && ring_index < ring_id;
+                // A Q chunk with no in-window K this iter (window_skip_q) mirrors the compute's
+                // per_q_valid_kv==0 path: the sparse reader delivers no Q/K/V and compute does NOT
+                // push the K-loop save/signal on non-last iters (only normalize_only on the last). The
+                // writer must therefore skip the save/signal-wait on those iters too — same range
+                // and window test the compute/reader use, so the decisions match exactly.
+                bool window_skip_q = false;
+                if constexpr (sliding_window_size > 0) {
+                    const auto sliding_q_plan =
+                        ttnn::operations::transformer::sdpa::ring_joint::build_ring_sliding_q_work_plan(
+                            chunked_enabled,
+                            q_chunk * Sq_chunk_t,
+                            Sq_chunk_t,
+                            ring_index,
+                            q_local_padded_Nt,
+                            ring_size,
+                            sliding_window_size,
+                            tt::constants::TILE_HEIGHT,
+                            kv_local_padded_Nt,
+                            Sk_chunk_t,
+                            logical_nt);
+                    if (sliding_q_plan.source_ranges_valid) {
+                        window_skip_q = sliding_q_plan.total_k_chunk_count == 0;
+                    } else {
+                        uint32_t window_num_kv_chunks = num_local_k_chunks;
+                        if (is_causal && is_balanced && ring_index > ring_id) {
+                            using Straddle = KCausalStraddleInfo<kv_local_padded_Nt, Sk_chunk_t>;
+                            if constexpr (Straddle::has_straddle) {
+                                window_num_kv_chunks = Straddle::straddle_chunk_id + 1;
+                            } else {
+                                window_num_kv_chunks /= 2;
+                            }
+                        }
+                        window_skip_q = true;
+                        for (uint32_t k_chunk = 0; k_chunk < window_num_kv_chunks; ++k_chunk) {
+                            if (balanced_ring_k_chunk_intersects_causal_window<
+                                    sliding_window_size,
+                                    tt::constants::TILE_HEIGHT>(
+                                    q_chunk * Sq_chunk_t,
+                                    Sq_chunk_t,
+                                    ring_index,
+                                    k_chunk * Sk_chunk_t,
+                                    Sk_chunk_t,
+                                    ring_id,
+                                    kv_local_padded_Nt,
+                                    ring_size)) {
+                                window_skip_q = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const bool skip_q = balanced_skip_q || window_skip_q;
 
                 const auto qi = get_q_chunk_info<has_joint_q>(
                     q_chunk, nb, nq, num_local_q_chunks, Sq_chunk_t, vDHt, Lt, q_local_padded_Nt);
@@ -719,7 +851,7 @@ void kernel_main() {
                 // compute skips these Q chunks entirely and doesn't need staging data.
                 // First active iter has no prior save (matches compute's is_first_kv_for_this_q).
                 if (!single_q_chunk && !is_first_active_iter) {
-                    if (balanced_skip_q && !is_last_ring_iter) {
+                    if (skip_q && !is_last_ring_iter) {
                         noc.async_read_barrier();
                     } else {
                         complete_restore(noc, cb_prev_out, out_num_tiles, cb_max_in, cb_sum_in, Sq_chunk_t);
@@ -745,7 +877,7 @@ void kernel_main() {
                 // write_out below. Reserving space in cb_prev_out here would block until
                 // normalize finishes, creating a cycle with cb_out. Deferred prefetch below
                 // runs after write_out to break the cycle.
-                const bool defer_prefetch = balanced_skip_q && is_last_ring_iter;
+                const bool defer_prefetch = skip_q && is_last_ring_iter;
                 if (!single_q_chunk && !is_first_active_iter && !defer_prefetch) {
                     prefetch_intra_ring(q_index + 1);
                 }
@@ -764,7 +896,7 @@ void kernel_main() {
                 // doesn't push the K-loop signal. Writer skips signal wait + save + write.
                 // On the last ring iter, compute runs normalize-only and pushes the signal;
                 // fall through to signal wait + write (no save — no ping-pong state to save).
-                if (balanced_skip_q && !is_last_ring_iter) {
+                if (skip_q && !is_last_ring_iter) {
                     continue;
                 }
 
@@ -815,12 +947,11 @@ void kernel_main() {
             }
         } else {
             for (uint32_t q_iter = 0; q_iter + global_q_start < global_q_end; ++q_iter) {
-                uint32_t global_q_chunk = remap_q_index(global_q_start + q_iter, num_q_chunks, use_zigzag_balancing);
-
-                // global_q_chunk is index into `B * NH * num_q_chunks`. Need to get nb, nq, q_chunk from this.
-                const uint32_t nb = global_q_chunk / (NH * num_q_chunks);
-                const uint32_t nq = (global_q_chunk % (NH * num_q_chunks)) / num_q_chunks;
-                const uint32_t q_chunk = global_q_chunk % num_q_chunks;
+                const auto decoded_q = decompose_scheduled_q_index<sliding_gqa_same_core>(
+                    global_q_start + q_iter, num_q_chunks, NH, use_zigzag_balancing);
+                const uint32_t nb = decoded_q.nb;
+                const uint32_t nq = decoded_q.nq;
+                const uint32_t q_chunk = decoded_q.q_chunk;
 
                 const auto qi = get_q_chunk_info<has_joint_q>(
                     q_chunk, nb, nq, num_local_q_chunks, Sq_chunk_t, vDHt, Lt, q_local_padded_Nt);
@@ -884,4 +1015,13 @@ void kernel_main() {
             noc.async_write_barrier();  // Ensure writes of output and LSE complete before next iteration
         }
     }
+
+#if defined(PROFILE_KERNEL)
+    DeviceTimestampedData("RJ_OUTPUT_WRITE_WORK_ITEMS", output_write_work_items);
+    DeviceTimestampedData("RJ_OUTPUT_WRITE_TILES", output_write_tiles);
+    DeviceTimestampedData("RJ_ACC_RESTORE_WORK_ITEMS", accumulator_restore_work_items);
+    DeviceTimestampedData("RJ_ACC_RESTORE_BYTES", accumulator_restore_bytes);
+    DeviceTimestampedData("RJ_ACC_SAVE_WORK_ITEMS", accumulator_save_work_items);
+    DeviceTimestampedData("RJ_ACC_SAVE_BYTES", accumulator_save_bytes);
+#endif
 }

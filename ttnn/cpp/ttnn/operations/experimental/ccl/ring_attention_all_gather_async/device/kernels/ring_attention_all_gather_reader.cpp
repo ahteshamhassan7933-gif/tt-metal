@@ -10,6 +10,7 @@
 #include "api/tensor/noc_traits.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
+#include "tools/profiler/kernel_profiler.hpp"
 #include <cstdint>
 #include <utility>
 
@@ -89,7 +90,13 @@ FORCE_INLINE void prefetch_batch_read_tiles(
 }
 
 void kernel_main() {
-    constexpr uint32_t page_size_base_idx = 11;
+    // Firmware and the kernel wrapper reserve the guaranteed main-scope slots.
+    // Keep the operation interval in the ordinary stream so both endpoints survive.
+    DeviceZoneScopedN("RJ_GATHER_READER");
+
+    constexpr bool one_hop_only = get_compile_time_arg_val(11) == 1;
+    constexpr uint32_t one_hop_slices_expected = get_compile_time_arg_val(12);
+    constexpr uint32_t page_size_base_idx = 13;
     constexpr auto inputs_args = make_tensor_accessor_args_tuple<num_inputs, page_size_base_idx + num_inputs>();
     constexpr auto outputs_args = make_tensor_accessor_args_tuple<
         num_inputs,
@@ -131,6 +138,14 @@ void kernel_main() {
         if (valid_pages < input_tile_id_end[input_idx]) {
             input_tile_id_end[input_idx] = valid_pages;
         }
+    }
+
+    uint32_t local_dram_bytes = 0;
+    for (uint32_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
+        const uint32_t page_count = input_tile_id_end[input_idx] > input_tile_id_start[input_idx]
+                                        ? input_tile_id_end[input_idx] - input_tile_id_start[input_idx]
+                                        : 0;
+        local_dram_bytes += page_count * input_batch_head_count[input_idx] * input_tensor_page_size;
     }
 
     auto inputs_tuple = make_tensor_accessor_tuple(inputs_args, arg_idx);
@@ -179,7 +194,13 @@ void kernel_main() {
     uint32_t slices_received = 0;
     uint32_t slices_expected = 0;
     uint32_t writes_expected = 0;
-    if constexpr (topology == Topology::Linear) {
+    if constexpr (one_hop_only) {
+        // Directional sliding halos terminate at the immediate neighbor. The
+        // receiver still waits for and publishes that neighbor's completion,
+        // but it must never read the received slice back from DRAM for another
+        // forwarding phase.
+        slices_expected = one_hop_slices_expected;
+    } else if constexpr (topology == Topology::Linear) {
         if constexpr (direction == 1) {
             slices_expected = num_targets_forward_direction;
             writes_expected = num_targets_backward_direction ? num_targets_forward_direction : 0;
@@ -282,4 +303,6 @@ void kernel_main() {
     }
     // Device 2.0 migration: legacy primitive retained, out_ready_sem is a GlobalSemaphore address.
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), 0);
+    DeviceTimestampedData("RJ_GATHER_LOCAL_DRAM_BYTES", local_dram_bytes);
+    DeviceTimestampedData("RJ_GATHER_FORWARD_DRAM_BYTES", local_dram_bytes * writes_expected);
 }

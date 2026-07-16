@@ -32,6 +32,26 @@ struct RingAttentionAllGatherAsyncMultiCoreWithWorkersProgramFactory {
 
 namespace ttnn {
 
+// Optional sparse, one-hop mode used by balanced sliding ring attention. The
+// ranges are tile rows within each local input shard. They intentionally name
+// the logical destination rather than the legacy kernel direction: the
+// all-gather "backward" worker sends to the next device, and vice versa.
+struct RingAttentionDirectionalGatherConfig {
+    uint32_t send_to_next_start_Ht = 0;
+    uint32_t send_to_next_count_Ht = 0;
+    uint32_t send_to_next_output_start_Ht = 0;
+    uint32_t send_to_previous_start_Ht = 0;
+    uint32_t send_to_previous_count_Ht = 0;
+    uint32_t send_to_previous_output_start_Ht = 0;
+    bool receive_from_previous = false;
+    bool receive_from_next = false;
+    bool compact_output = false;
+    // Chunked sliding attention needs the final device's previous-group tail
+    // on device 0, so its predecessor exchange is cyclic. Balanced sliding
+    // leaves this false because its causal sequence boundaries never wrap.
+    bool wrap_around = false;
+};
+
 namespace ring_attention_all_gather_async_detail {
 
 // All-gather reader runtime-arg layout: [0]=dim, [1]=ring_size, [2]=out_ready_sem,
@@ -41,6 +61,9 @@ constexpr uint32_t kReaderRuntimeArgHeaderCount = 3;
 // [4]=out_ready_sem, followed by one tensor-descriptor block per gathered input.
 constexpr uint32_t kWriterRuntimeArgHeaderCount = 5;
 constexpr uint32_t kTensorDescriptorFieldCount = 9;
+constexpr uint32_t kInputTensorWtFieldOffset = 0;
+constexpr uint32_t kInputTileIdStartFieldOffset = 5;
+constexpr uint32_t kInputTileIdEndFieldOffset = 6;
 constexpr uint32_t kInputBatchBaseFieldOffset = 7;
 // Per-(batch,head) page count each worker is allowed to gather. Defaults to the full input
 // (input_Ht * input_Wt); the fused ring_joint_sdpa path patches it down to the logical_n-valid
@@ -88,6 +111,9 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     // only the valid (e.g. logical_n-sized) prefix. Capped to the input height per gathered tensor.
     // std::nullopt => gather the full input (default). The fused ring_joint_sdpa path also re-patches
     // this per dispatch on cache hits (see apply_ring_joint_scalar_runtime_args).
-    std::optional<uint32_t> gather_valid_Ht = std::nullopt);
+    std::optional<uint32_t> gather_valid_Ht = std::nullopt,
+    // When present, exchange only the specified ranges with immediate logical
+    // neighbors. `wrap_around` permits the ring_size-1/device-0 edge.
+    std::optional<RingAttentionDirectionalGatherConfig> directional_gather = std::nullopt);
 
 }  // namespace ttnn

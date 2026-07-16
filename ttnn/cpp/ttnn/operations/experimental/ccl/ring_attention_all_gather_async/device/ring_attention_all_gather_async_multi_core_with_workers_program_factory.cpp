@@ -125,7 +125,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     const CoreCoord core_grid_offset,
     ttnn::ccl::CoreAllocationStrategy core_allocation_strategy,
     std::optional<uint32_t> input_batch_slice_idx,
-    std::optional<uint32_t> gather_valid_Ht) {
+    std::optional<uint32_t> gather_valid_Ht,
+    std::optional<RingAttentionDirectionalGatherConfig> directional_gather) {
     using tt::tt_metal::CBDescriptor;
     using tt::tt_metal::CBFormatDescriptor;
     using tt::tt_metal::KernelDescriptor;
@@ -159,13 +160,28 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     // Get OP Config, topology config
     std::vector<Tensor> input_tensors = input_tensor;
     const std::vector<Tensor>& output_tensors = output_tensor;
-    const auto& op_config = ttnn::ccl::CCLOpConfig(input_tensors, output_tensors, topology);
+    // Directional mode is always a single explicit unicast hop. Interior
+    // neighbors retain the linear transport used by balanced sliding halos;
+    // only the two endpoints need ring routing for the last-device/first-device edge.
+    // The reader's explicit one-hop count prevents endpoint payload forwarding.
+    const bool directional_wrap_endpoint = directional_gather.has_value() && directional_gather->wrap_around &&
+                                           (ring_index == 0 || ring_index + 1 == ring_size);
+    const auto transport_topology =
+        directional_gather.has_value() && !directional_wrap_endpoint ? ttnn::ccl::Topology::Linear : topology;
+    const auto& op_config = ttnn::ccl::CCLOpConfig(input_tensors, output_tensors, transport_topology);
     auto [unicast_forward_args, unicast_backward_args] = ccl::get_forward_backward_line_unicast_configuration(
         target_device_coord, forward_device_coord, backward_device_coord, mesh_device);
     auto [num_targets_forward, num_targets_backward, dynamic_alternate] =
         ttnn::ccl::get_forward_backward_configuration(ring_size, ring_index, topology);
     if (topology == ttnn::ccl::Topology::Ring && ring_index % 2 == 0) {
         std::swap(num_targets_forward, num_targets_backward);
+    }
+    if (directional_gather.has_value()) {
+        const bool has_next = directional_gather->wrap_around || ring_index + 1 < ring_size;
+        const bool has_previous = directional_gather->wrap_around || ring_index > 0;
+        num_targets_forward = has_next && directional_gather->send_to_next_count_Ht > 0 ? 1 : 0;
+        num_targets_backward = has_previous && directional_gather->send_to_previous_count_Ht > 0 ? 1 : 0;
+        dynamic_alternate = false;
     }
     // Get worker cores
     // 2 sender (forward/backward, each with a reader/writer)
@@ -269,17 +285,19 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     sender_reader_forward_kernel.core_ranges = sender_forward_core_ranges;
     sender_reader_forward_kernel.config = WriterConfigDescriptor{};
     sender_reader_forward_kernel.compile_time_args = {
-        ring_index,                       // my_chip_id
-        sender_forward_cb_index,          // cb_forward_id
-        num_pages_per_packet,             // packet_size_in_pages
-        op_config.get_page_size(),        // tensor0_page_size
-        num_targets_forward,              // num_slices_forward_direction
-        num_targets_backward,             // num_slices_backward_direction
-        static_cast<uint32_t>(topology),  // topology
-        tiles_to_write_per_packet,        // contig_pages_advanced
-        num_inputs,                       // num_inputs
-        1,                                // direction
-        fuse_op,                          // fused op
+        ring_index,                                             // my_chip_id
+        sender_forward_cb_index,                                // cb_forward_id
+        num_pages_per_packet,                                   // packet_size_in_pages
+        op_config.get_page_size(),                              // tensor0_page_size
+        num_targets_forward,                                    // num_slices_forward_direction
+        num_targets_backward,                                   // num_slices_backward_direction
+        static_cast<uint32_t>(transport_topology),              // topology
+        tiles_to_write_per_packet,                              // contig_pages_advanced
+        num_inputs,                                             // num_inputs
+        1,                                                      // direction
+        fuse_op,                                                // fused op
+        static_cast<uint32_t>(directional_gather.has_value()),  // one_hop_only
+        static_cast<uint32_t>(directional_gather.has_value() && directional_gather->receive_from_next),
     };
     for (uint32_t i = 0; i < num_inputs; i++) {
         sender_reader_forward_kernel.compile_time_args.push_back(op_config.get_page_size());
@@ -302,22 +320,28 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     sender_writer_forward_kernel.core_ranges = sender_forward_core_ranges;
     sender_writer_forward_kernel.config = ReaderConfigDescriptor{};
     sender_writer_forward_kernel.compile_time_args = {
-        ring_index,                               // my_chip_id
-        reserved_packet_header_forward_CB_index,  // reserved_packet_header_cb_id
-        num_packet_headers_storable,              // num_packet_headers_storable
-        sender_forward_cb_index,                  // cb_forward_id
-        num_pages_per_packet,                     // packet_size_in_pages
-        op_config.get_page_size(),                // tensor0_page_size
-        num_targets_forward,                      // num_targets_forward_direction
-        num_targets_backward,                     // num_targets_backward_direction
-        dynamic_alternate,                        // alternate
-        fuse_op,                                  // fused op
-        static_cast<uint32_t>(topology),          // topology
-        tiles_to_write_per_packet,                // contig_pages_advanced
-        num_inputs,                               // num_inputs
-        1,                                        // direction
-        unicast_backward_args[0],                 // unicast route arg0 (dst_mesh_id or 0)
-        unicast_backward_args[1],                 // unicast route arg1 (dst_chip_id or distance_in_hops)
+        ring_index,                                             // my_chip_id
+        reserved_packet_header_forward_CB_index,                // reserved_packet_header_cb_id
+        num_packet_headers_storable,                            // num_packet_headers_storable
+        sender_forward_cb_index,                                // cb_forward_id
+        num_pages_per_packet,                                   // packet_size_in_pages
+        op_config.get_page_size(),                              // tensor0_page_size
+        num_targets_forward,                                    // num_targets_forward_direction
+        num_targets_backward,                                   // num_targets_backward_direction
+        dynamic_alternate,                                      // alternate
+        fuse_op,                                                // fused op
+        static_cast<uint32_t>(transport_topology),              // topology
+        tiles_to_write_per_packet,                              // contig_pages_advanced
+        num_inputs,                                             // num_inputs
+        1,                                                      // direction
+        unicast_backward_args[0],                               // unicast route arg0 (dst_mesh_id or 0)
+        unicast_backward_args[1],                               // unicast route arg1 (dst_chip_id or distance_in_hops)
+        static_cast<uint32_t>(directional_gather.has_value()),  // one_hop_only
+        static_cast<uint32_t>(directional_gather.has_value() && directional_gather->compact_output),
+        directional_gather.has_value() ? directional_gather->send_to_previous_start_Ht : 0,
+        directional_gather.has_value() ? directional_gather->send_to_previous_output_start_Ht : 0,
+        static_cast<uint32_t>(directional_gather.has_value() && directional_gather->wrap_around),
+        directional_gather.has_value() ? directional_gather->send_to_previous_count_Ht : 0,
     };
     for (uint32_t i = 0; i < num_inputs; i++) {
         sender_writer_forward_kernel.compile_time_args.push_back(op_config.get_page_size());
@@ -337,17 +361,19 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     sender_reader_backward_kernel.core_ranges = sender_backward_core_ranges;
     sender_reader_backward_kernel.config = WriterConfigDescriptor{};
     sender_reader_backward_kernel.compile_time_args = {
-        ring_index,                       // my_chip_id
-        sender_backward_cb_index,         // cb_backward_id
-        num_pages_per_packet,             // packet_size_in_pages
-        op_config.get_page_size(),        // tensor0_page_size
-        num_targets_forward,              // num_slices_forward_direction
-        num_targets_backward,             // num_slices_backward_direction
-        static_cast<uint32_t>(topology),  // topology
-        tiles_to_write_per_packet,        // contig_pages_advanced
-        num_inputs,                       // num_inputs
-        0,                                // direction
-        fuse_op,                          // fused op
+        ring_index,                                             // my_chip_id
+        sender_backward_cb_index,                               // cb_backward_id
+        num_pages_per_packet,                                   // packet_size_in_pages
+        op_config.get_page_size(),                              // tensor0_page_size
+        num_targets_forward,                                    // num_slices_forward_direction
+        num_targets_backward,                                   // num_slices_backward_direction
+        static_cast<uint32_t>(transport_topology),              // topology
+        tiles_to_write_per_packet,                              // contig_pages_advanced
+        num_inputs,                                             // num_inputs
+        0,                                                      // direction
+        fuse_op,                                                // fused op
+        static_cast<uint32_t>(directional_gather.has_value()),  // one_hop_only
+        static_cast<uint32_t>(directional_gather.has_value() && directional_gather->receive_from_previous),
     };
     for (uint32_t i = 0; i < num_inputs; i++) {
         sender_reader_backward_kernel.compile_time_args.push_back(op_config.get_page_size());
@@ -370,22 +396,28 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     sender_writer_backward_kernel.core_ranges = sender_backward_core_ranges;
     sender_writer_backward_kernel.config = ReaderConfigDescriptor{};
     sender_writer_backward_kernel.compile_time_args = {
-        ring_index,                                // my_chip_id
-        reserved_packet_header_backward_CB_index,  // reserved_packet_header_cb_id
-        num_packet_headers_storable,               // num_packet_headers_storable
-        sender_backward_cb_index,                  // cb_backward_id
-        num_pages_per_packet,                      // packet_size_in_pages
-        op_config.get_page_size(),                 // tensor0_page_size
-        num_targets_forward,                       // num_targets_forward_direction
-        num_targets_backward,                      // num_targets_backward_direction
-        dynamic_alternate,                         // alternate
-        fuse_op,                                   // fused op
-        static_cast<uint32_t>(topology),           // topology
-        tiles_to_write_per_packet,                 // contig_pages_advanced
-        num_inputs,                                // num_inputs
-        0,                                         // direction
-        unicast_forward_args[0],                   // unicast route arg0 (dst_mesh_id or 0)
-        unicast_forward_args[1],                   // unicast route arg1 (dst_chip_id or distance_in_hops)
+        ring_index,                                             // my_chip_id
+        reserved_packet_header_backward_CB_index,               // reserved_packet_header_cb_id
+        num_packet_headers_storable,                            // num_packet_headers_storable
+        sender_backward_cb_index,                               // cb_backward_id
+        num_pages_per_packet,                                   // packet_size_in_pages
+        op_config.get_page_size(),                              // tensor0_page_size
+        num_targets_forward,                                    // num_targets_forward_direction
+        num_targets_backward,                                   // num_targets_backward_direction
+        dynamic_alternate,                                      // alternate
+        fuse_op,                                                // fused op
+        static_cast<uint32_t>(transport_topology),              // topology
+        tiles_to_write_per_packet,                              // contig_pages_advanced
+        num_inputs,                                             // num_inputs
+        0,                                                      // direction
+        unicast_forward_args[0],                                // unicast route arg0 (dst_mesh_id or 0)
+        unicast_forward_args[1],                                // unicast route arg1 (dst_chip_id or distance_in_hops)
+        static_cast<uint32_t>(directional_gather.has_value()),  // one_hop_only
+        static_cast<uint32_t>(directional_gather.has_value() && directional_gather->compact_output),
+        directional_gather.has_value() ? directional_gather->send_to_next_start_Ht : 0,
+        directional_gather.has_value() ? directional_gather->send_to_next_output_start_Ht : 0,
+        static_cast<uint32_t>(directional_gather.has_value() && directional_gather->wrap_around),
+        directional_gather.has_value() ? directional_gather->send_to_next_count_Ht : 0,
     };
     for (uint32_t i = 0; i < num_inputs; i++) {
         sender_writer_backward_kernel.compile_time_args.push_back(op_config.get_page_size());
@@ -436,69 +468,112 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     for (uint32_t link = 0; link < num_links; link++) {
         // Set Sender Reader runtime args
 
-        std::vector<uint32_t> tensor_descriptor_args;
-        for (uint32_t i = 0; i < num_inputs; i++) {
-            const auto input_tensor_num_pages = input_tensor[i].buffer()->num_pages();
-            const auto input_tensor_shape = input_tensor[i].padded_shape();
-            const auto output_tensor_shape = output_tensor[i].padded_shape();
-            const uint32_t num_heads = input_tensor_shape[1];
-            // single_batch_head_num_pages is always pages-per-(batch,head); independent of slicing.
-            const uint32_t full_batch_head_size = input_tensor_shape[0] * num_heads;
+        const auto build_tensor_descriptor_args = [&](uint32_t range_start_Ht, uint32_t range_count_Ht) {
+            std::vector<uint32_t> tensor_descriptor_args;
+            for (uint32_t i = 0; i < num_inputs; i++) {
+                const auto input_tensor_num_pages = input_tensor[i].buffer()->num_pages();
+                const auto input_tensor_shape = input_tensor[i].padded_shape();
+                const auto output_tensor_shape = output_tensor[i].padded_shape();
+                const uint32_t num_heads = input_tensor_shape[1];
+                // single_batch_head_num_pages is always pages-per-(batch,head); independent of slicing.
+                const uint32_t full_batch_head_size = input_tensor_shape[0] * num_heads;
 
-            uint32_t single_batch_head_num_pages = input_tensor_num_pages / full_batch_head_size;
-            const uint32_t base_pages_per_worker = single_batch_head_num_pages / num_links;
-            const uint32_t remainder = single_batch_head_num_pages % num_links;
-            const uint32_t input_tile_id_start = (link * base_pages_per_worker) + std::min(link, remainder);
-            const uint32_t input_tile_id_end = ((link + 1) * base_pages_per_worker) + std::min(link + 1, remainder);
+                uint32_t single_batch_head_num_pages = input_tensor_num_pages / full_batch_head_size;
+                const uint32_t input_tensor_Wt = input_tensor_shape[3] / tt::constants::TILE_WIDTH;
+                const uint32_t input_tensor_Ht = input_tensor_shape[2] / tt::constants::TILE_HEIGHT;
+                const uint32_t output_tensor_Wt = output_tensor_shape[3] / tt::constants::TILE_WIDTH;
+                const uint32_t output_tensor_Ht = output_tensor_shape[2] / tt::constants::TILE_HEIGHT;
+                TT_ASSERT(!(input_tensor_shape[3] % tt::constants::TILE_WIDTH));
+                TT_ASSERT(!(output_tensor_shape[3] % tt::constants::TILE_WIDTH));
 
-            const uint32_t input_tensor_Wt = input_tensor_shape[3] / tt::constants::TILE_WIDTH;
-            const uint32_t input_tensor_Ht = input_tensor_shape[2] / tt::constants::TILE_HEIGHT;
-            const uint32_t output_tensor_Wt = output_tensor_shape[3] / tt::constants::TILE_WIDTH;
-            const uint32_t output_tensor_Ht = output_tensor_shape[2] / tt::constants::TILE_HEIGHT;
-            TT_ASSERT(!(input_tensor_shape[3] % tt::constants::TILE_WIDTH));
-            TT_ASSERT(!(output_tensor_shape[3] % tt::constants::TILE_WIDTH));
-
-            // Single-slot gather: read only slot `input_batch_slice_idx`'s `num_heads` blocks (from
-            // `input_batch_base`); the writer emits them to output slot 0. A batch-1 output suffices,
-            // but a full-batch output also works (only slot 0 written). std::nullopt => full batch.
-            uint32_t batch_head_size = full_batch_head_size;
-            uint32_t input_batch_base = 0;
-            if (input_batch_slice_idx.has_value()) {
+                const uint32_t selected_start_Ht = directional_gather.has_value() ? range_start_Ht : 0;
+                const uint32_t selected_count_Ht = directional_gather.has_value() ? range_count_Ht : input_tensor_Ht;
                 TT_FATAL(
-                    *input_batch_slice_idx < input_tensor_shape[0],
-                    "input_batch_slice_idx={} out of range for input batch={}",
-                    *input_batch_slice_idx,
-                    input_tensor_shape[0]);
-                batch_head_size = num_heads;
-                input_batch_base = ring_attention_all_gather_async_detail::input_batch_base_pages(
-                    *input_batch_slice_idx, num_heads, input_tensor_Ht, input_tensor_Wt);
-            }
+                    selected_start_Ht <= input_tensor_Ht && selected_count_Ht <= input_tensor_Ht - selected_start_Ht,
+                    "Directional gather range [{}, {}) exceeds input Ht={}",
+                    selected_start_Ht,
+                    selected_start_Ht + selected_count_Ht,
+                    input_tensor_Ht);
+                const uint32_t selected_start_page = selected_start_Ht * input_tensor_Wt;
+                const uint32_t selected_page_count = selected_count_Ht * input_tensor_Wt;
+                const uint32_t base_pages_per_worker = selected_page_count / num_links;
+                const uint32_t remainder = selected_page_count % num_links;
+                const uint32_t input_tile_id_start =
+                    selected_start_page + (link * base_pages_per_worker) + std::min(link, remainder);
+                const uint32_t input_tile_id_end =
+                    selected_start_page + ((link + 1) * base_pages_per_worker) + std::min(link + 1, remainder);
 
-            tensor_descriptor_args.push_back(input_tensor_Wt);      // 0 == input_tensor_Wt
-            tensor_descriptor_args.push_back(input_tensor_Ht);      // 1 == input_tensor_Ht
-            tensor_descriptor_args.push_back(output_tensor_Wt);     // 2 == output_tensor_Wt
-            tensor_descriptor_args.push_back(output_tensor_Ht);     // 3 == output_tensor_Ht
-            tensor_descriptor_args.push_back(batch_head_size);      // 4 == batch_head_size (bh-loop count)
-            tensor_descriptor_args.push_back(input_tile_id_start);  // 5 == input_tile_id_start
-            tensor_descriptor_args.push_back(input_tile_id_end);    // 6 == input_tile_id_end
-            tensor_descriptor_args.push_back(input_batch_base);     // 7 == input_batch_base (phase-1 input page offset)
-            // 8 == valid pages per (batch,head) to gather. Default: full input slab (no clamp). When
-            // gather_valid_Ht is set (fused ring_joint_sdpa with an oversized cache), bound it to the
-            // first gather_valid_Ht tile-rows so only kv_actual-sized data moves. The fused path also
-            // re-patches this per dispatch on cache hits (apply_ring_joint_scalar_runtime_args); setting
-            // it here makes the cache-miss (first) dispatch bounded too.
-            const uint32_t valid_pages_per_batch_head =
-                gather_valid_Ht.has_value() ? std::min(*gather_valid_Ht, input_tensor_Ht) * input_tensor_Wt
-                                            : single_batch_head_num_pages;
-            tensor_descriptor_args.push_back(valid_pages_per_batch_head);  // 8 == valid_pages_per_batch_head
-        }
+                // Single-slot gather: read only slot `input_batch_slice_idx`'s `num_heads` blocks (from
+                // `input_batch_base`); the writer emits them to output slot 0. A batch-1 output suffices,
+                // but a full-batch output also works (only slot 0 written). std::nullopt => full batch.
+                uint32_t batch_head_size = full_batch_head_size;
+                uint32_t input_batch_base = 0;
+                if (input_batch_slice_idx.has_value()) {
+                    TT_FATAL(
+                        *input_batch_slice_idx < input_tensor_shape[0],
+                        "input_batch_slice_idx={} out of range for input batch={}",
+                        *input_batch_slice_idx,
+                        input_tensor_shape[0]);
+                    batch_head_size = num_heads;
+                    input_batch_base = ring_attention_all_gather_async_detail::input_batch_base_pages(
+                        *input_batch_slice_idx, num_heads, input_tensor_Ht, input_tensor_Wt);
+                }
+
+                tensor_descriptor_args.push_back(input_tensor_Wt);      // 0 == input_tensor_Wt
+                tensor_descriptor_args.push_back(input_tensor_Ht);      // 1 == input_tensor_Ht
+                tensor_descriptor_args.push_back(output_tensor_Wt);     // 2 == output_tensor_Wt
+                tensor_descriptor_args.push_back(output_tensor_Ht);     // 3 == output_tensor_Ht
+                tensor_descriptor_args.push_back(batch_head_size);      // 4 == batch_head_size (bh-loop count)
+                tensor_descriptor_args.push_back(input_tile_id_start);  // 5 == input_tile_id_start
+                tensor_descriptor_args.push_back(input_tile_id_end);    // 6 == input_tile_id_end
+                tensor_descriptor_args.push_back(
+                    input_batch_base);  // 7 == input_batch_base (phase-1 input page offset)
+                // 8 == valid pages per (batch,head) to gather. Default: full input slab (no clamp). When
+                // gather_valid_Ht is set (fused ring_joint_sdpa with an oversized cache), bound it to the
+                // first gather_valid_Ht tile-rows so only kv_actual-sized data moves. The fused path also
+                // re-patches this per dispatch on cache hits (apply_ring_joint_scalar_runtime_args); setting
+                // it here makes the cache-miss (first) dispatch bounded too.
+                const uint32_t valid_pages_per_batch_head =
+                    gather_valid_Ht.has_value() ? std::min(*gather_valid_Ht, input_tensor_Ht) * input_tensor_Wt
+                                                : single_batch_head_num_pages;
+                tensor_descriptor_args.push_back(valid_pages_per_batch_head);  // 8 == valid_pages_per_batch_head
+            }
+            return tensor_descriptor_args;
+        };
+
+        const auto dense_or_next_start = directional_gather.has_value() ? directional_gather->send_to_next_start_Ht : 0;
+        const auto dense_or_next_count = directional_gather.has_value() ? directional_gather->send_to_next_count_Ht : 0;
+        const auto dense_or_previous_start =
+            directional_gather.has_value() ? directional_gather->send_to_previous_start_Ht : 0;
+        const auto dense_or_previous_count =
+            directional_gather.has_value() ? directional_gather->send_to_previous_count_Ht : 0;
+        // Legacy "forward" workers send toward the previous device. Legacy
+        // "backward" workers send toward the next device.
+        const auto tensor_descriptor_args_forward =
+            build_tensor_descriptor_args(dense_or_previous_start, dense_or_previous_count);
+        const auto tensor_descriptor_args_backward =
+            build_tensor_descriptor_args(dense_or_next_start, dense_or_next_count);
+        const auto build_writer_tensor_descriptor_args = [&](const std::vector<uint32_t>& reader_args,
+                                                             uint32_t directional_start_Ht) {
+            auto writer_args = reader_args;
+            for (uint32_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
+                writer_args
+                    [input_idx * ring_attention_all_gather_async_detail::kTensorDescriptorFieldCount +
+                     ring_attention_all_gather_async_detail::kInputBatchBaseFieldOffset] = directional_start_Ht;
+            }
+            return writer_args;
+        };
+        const auto writer_tensor_descriptor_args_forward =
+            build_writer_tensor_descriptor_args(tensor_descriptor_args_forward, dense_or_previous_start);
+        const auto writer_tensor_descriptor_args_backward =
+            build_writer_tensor_descriptor_args(tensor_descriptor_args_backward, dense_or_next_start);
 
         KernelDescriptor::RTArgList reader_forward_rt_args;
         reader_forward_rt_args.push_back(static_cast<uint32_t>(dim));  // dim to gather on
         reader_forward_rt_args.push_back(ring_size);                   // ring_size
         reader_forward_rt_args.push_back(
-            static_cast<uint32_t>(semaphore.at(1).address()));  // out_ready_semaphore_backward
-        reader_forward_rt_args.append(tensor_descriptor_args);
+            static_cast<uint32_t>(semaphore.at(1).address()));  // smuggled-rta-ok: persistent GlobalSemaphore address
+        reader_forward_rt_args.append(tensor_descriptor_args_forward);
         for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
             reader_forward_rt_args.push_back(input_tensor[input_idx].buffer());
         }
@@ -517,8 +592,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         reader_backward_rt_args.push_back(static_cast<uint32_t>(dim));  // dim to gather on
         reader_backward_rt_args.push_back(ring_size);                   // ring_size
         reader_backward_rt_args.push_back(
-            static_cast<uint32_t>(semaphore.at(0).address()));  // out_ready_semaphore_backward
-        reader_backward_rt_args.append(tensor_descriptor_args);
+            static_cast<uint32_t>(semaphore.at(0).address()));  // smuggled-rta-ok: persistent GlobalSemaphore address
+        reader_backward_rt_args.append(tensor_descriptor_args_backward);
         for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
             reader_backward_rt_args.push_back(input_tensor[input_idx].buffer());
         }
@@ -545,8 +620,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         writer_forward_rt_args.push_back(static_cast<uint32_t>(sender_forward_worker_core.y));  // out_ready_sem_noc0_y
         writer_forward_rt_args.push_back(ring_size);                                            // ring_size
         writer_forward_rt_args.push_back(
-            static_cast<uint32_t>(semaphore.at(1).address()));  // out_ready_semaphore_backward
-        writer_forward_rt_args.append(tensor_descriptor_args);
+            static_cast<uint32_t>(semaphore.at(1).address()));  // smuggled-rta-ok: persistent GlobalSemaphore address
+        writer_forward_rt_args.append(writer_tensor_descriptor_args_forward);
         for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
             writer_forward_rt_args.push_back(output_tensor[input_idx].buffer());
         }
@@ -581,8 +656,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             static_cast<uint32_t>(sender_backward_worker_core.y));  // out_ready_sem_noc0_y
         writer_backward_rt_args.push_back(ring_size);               // ring_size
         writer_backward_rt_args.push_back(
-            static_cast<uint32_t>(semaphore.at(0).address()));  // out_ready_semaphore_backward
-        writer_backward_rt_args.append(tensor_descriptor_args);
+            static_cast<uint32_t>(semaphore.at(0).address()));  // smuggled-rta-ok: persistent GlobalSemaphore address
+        writer_backward_rt_args.append(writer_tensor_descriptor_args_backward);
         for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
             writer_backward_rt_args.push_back(output_tensor[input_idx].buffer());
         }

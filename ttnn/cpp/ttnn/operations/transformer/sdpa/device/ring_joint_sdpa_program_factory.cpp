@@ -4,6 +4,9 @@
 
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.hpp"
 #include "kernels/dataflow/chunked_prefill_utils.hpp"
+#include "kernels/sliding_window_geometry.hpp"
+#include "sliding_gqa_schedule.hpp"
+#include "sliding_halo_layout.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_joint_chain_layout.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_id_sequencer.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
@@ -27,6 +30,7 @@
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <hostdevcommon/common_values.hpp>
+#include "tt_metal/common/env_lib.hpp"
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operation.hpp"
 
@@ -82,6 +86,7 @@ struct RingJointRuntimeDerivation {
     uint32_t q_local_padded_Nt = 0;
     uint32_t kv_local_padded_Nt = 0;
     uint32_t q_chunk_group_tile_count = 0;
+    uint32_t q_chunk_tile_count = 0;
     uint32_t num_local_k_chunks = 0;
     uint32_t k_chunk_tile_count = 0;
     uint32_t num_joint_k_chunks = 0;
@@ -89,6 +94,8 @@ struct RingJointRuntimeDerivation {
     bool kernel_chunked = false;
     bool kv_pad_rotation_enabled = false;
     bool kernel_is_causal = false;
+    bool has_sliding_window = false;
+    uint32_t sliding_window_size = 0;
 };
 
 struct RingJointRuntimeArgLayout {
@@ -126,7 +133,8 @@ constexpr uint32_t kAllGatherWriterBackwardKernelIndex = 6;
 
 // Runtime-arg offsets used by cache-hit patching. Descriptor construction appends the same slots through
 // CheckedRuntimeArgList, so future layout edits fail on program creation instead of corrupting cache hits.
-constexpr uint32_t kReaderBaseBufferArgCount = 5;
+// Q, K, V, gathered K, gathered V, and attention sink (nullable).
+constexpr uint32_t kReaderBaseBufferArgCount = 6;
 constexpr uint32_t kReaderJointBufferArgCount = 3;
 constexpr uint32_t kReaderQWorkArgCount = 3;
 constexpr uint32_t kRingJointChainConfigArgCount = ring_joint::kChainConfigRuntimeArgCount;
@@ -180,6 +188,70 @@ uint32_t kv_global_tile_for_host_ring_plan(
     return ring_id * kv_local_padded_tile_count + local_tile_start;
 }
 
+// Return whether any Q chunk owned by this device intersects this ring shard's K chunks.
+// Sliding-window pruning is Q-dependent, but the kernels share one device-wide ring mask;
+// taking the union over local Q chunks makes that coarse mask safe for every worker core.
+bool sliding_ring_iter_does_work(
+    const RingWritePlan& ring_write_plan,
+    const RingJointRuntimeDerivation& derivation,
+    uint32_t ring_id,
+    bool is_balanced) {
+    if (!derivation.has_sliding_window || !derivation.kernel_is_causal || !is_balanced) {
+        return true;
+    }
+
+    // Joint K/V uses a separate coordinate space. Keep its ring iteration active until
+    // sliding-window joint attention has an explicit host-side coordinate mapping.
+    if (ring_id == derivation.ring_size - 1 && derivation.num_joint_k_chunks > 0) {
+        return true;
+    }
+
+    const uint32_t ring_index = ring_write_plan.device_index;
+    const uint32_t half = derivation.q_local_padded_Nt / 2;
+    uint32_t iter_num_kv_chunks = derivation.num_local_k_chunks;
+    if (ring_index > ring_id) {
+        iter_num_kv_chunks = tt::div_up(derivation.kv_local_padded_Nt / 2, derivation.k_chunk_tile_count);
+    }
+
+    for (uint32_t q_local_start = 0; q_local_start < derivation.q_local_padded_Nt;
+         q_local_start += derivation.q_chunk_tile_count) {
+        if (ring_index < ring_id && q_local_start < half) {
+            continue;
+        }
+        const auto q_work_plan = ring_joint::build_sliding_q_work_plan(
+            q_local_start,
+            derivation.q_chunk_tile_count,
+            ring_index,
+            derivation.q_local_padded_Nt,
+            derivation.ring_size,
+            derivation.sliding_window_size,
+            tt::constants::TILE_HEIGHT);
+
+        for (uint32_t k_chunk = 0; k_chunk < iter_num_kv_chunks; ++k_chunk) {
+            const uint32_t k_local_start = k_chunk * derivation.k_chunk_tile_count;
+            if (k_local_start >= derivation.kv_local_padded_Nt ||
+                kv_global_tile_for_host_ring_plan(
+                    derivation.kernel_chunked,
+                    ring_id,
+                    k_local_start,
+                    derivation.q_chunk_group_tile_count,
+                    derivation.q_local_padded_Nt,
+                    derivation.kv_local_padded_Nt) >= derivation.logical_nt) {
+                continue;
+            }
+            if (q_work_plan.k_chunk_intersects(
+                    k_local_start,
+                    derivation.k_chunk_tile_count,
+                    ring_id,
+                    derivation.kv_local_padded_Nt,
+                    derivation.ring_size)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Build the per-device ring-loop masks passed to reader/compute/writer. This mirrors the kernel
 // ring-id order, marks ring_iter entries that have non-padded spatial or joint KV work, and applies
 // the same causal unbalanced skip rule used by compute.
@@ -224,14 +296,18 @@ RingWorkPlan build_ring_work_plan_impl(
             (derivation.kernel_chunked && !derivation.kv_pad_rotation_enabled) || valid_spatial_kv_chunks > 0;
         const bool ring_iter_does_work =
             (has_kv_work || joint_contributes) &&
-            !(derivation.kernel_is_causal && ring_write_plan.device_index < ring_id && !is_balanced);
+            !(derivation.kernel_is_causal && ring_write_plan.device_index < ring_id && !is_balanced) &&
+            sliding_ring_iter_does_work(ring_write_plan, derivation, ring_id, is_balanced);
         if (ring_iter_does_work) {
             plan.masks.active_ring_iter_mask |= (1u << ring_iter);
             if constexpr (TrackLastActiveIter) {
                 plan.last_active_ring_iter = ring_iter;
             }
         }
-        if (valid_kv_chunks <= 1) {
+        // Sliding pruning is Q-dependent, so the dense per-iter count is not a safe indication
+        // of how many entries compute will consume. Use the writer's early-flush schedule for
+        // every sliding iter; it is required when a particular Q retains only one K chunk.
+        if (derivation.has_sliding_window || valid_kv_chunks <= 1) {
             plan.masks.single_valid_kv_chunk_mask |= (1u << ring_iter);
         }
     }
@@ -307,6 +383,15 @@ RingWritePlan build_ring_write_plan(
     plan.device_index = ttnn::ccl::get_linearized_index_from_physical_coord(
         tensor_args.input_q, coord, args.all_gather_operation_attributes.cluster_axis);
 
+    // Chunked sliding consumes the local slab followed by its cyclic
+    // predecessor. Keep that dependency on direction 1 for every device,
+    // independent of the dense ring's parity-based split.
+    if (args.sliding_window_size.has_value() && tensor_args.is_chunked() && !args.is_cross) {
+        plan.forward_writes_expected = 1;
+        plan.backward_writes_expected = 0;
+        return plan;
+    }
+
     auto [num_targets_forward, num_targets_backward, dynamic_alternate] = ttnn::ccl::get_forward_backward_configuration(
         args.all_gather_operation_attributes.ring_size,
         plan.device_index,
@@ -345,6 +430,7 @@ RingJointRuntimeDerivation build_runtime_derivation(
     derivation.q_local_padded_Nt = q_local_padded_N / tt::constants::TILE_HEIGHT;
     derivation.kv_local_padded_Nt = kv_local_padded_N / tt::constants::TILE_HEIGHT;
     derivation.q_chunk_group_tile_count = derivation.q_local_padded_Nt * derivation.ring_size;
+    derivation.q_chunk_tile_count = args.get_q_chunk_size() / tt::constants::TILE_HEIGHT;
     derivation.num_local_k_chunks = tt::div_up(kv_local_padded_N, k_chunk_size);
     derivation.k_chunk_tile_count = k_chunk_size / tt::constants::TILE_HEIGHT;
     derivation.num_joint_k_chunks = tt::div_up(L, k_chunk_size);
@@ -354,6 +440,8 @@ RingJointRuntimeDerivation build_runtime_derivation(
     derivation.kernel_chunked = tensor_args.is_chunked() && !args.is_cross;
     derivation.kv_pad_rotation_enabled = args.has_kv_pad_rotation();
     derivation.kernel_is_causal = args.is_causal && !derivation.kernel_chunked;
+    derivation.sliding_window_size = args.sliding_window_size.value_or(0);
+    derivation.has_sliding_window = derivation.sliding_window_size > 0;
 
     TT_FATAL(
         derivation.ring_size <= std::numeric_limits<uint32_t>::digits,
@@ -560,6 +648,107 @@ void apply_ring_joint_scalar_runtime_args(
         patch_all_gather_valid_pages(kAllGatherWriterBackwardKernelIndex, ag_rt::kWriterRuntimeArgHeaderCount);
     }
 
+    uint32_t reader_active_ring_iter_mask = values.active_ring_iter_mask;
+    const uint32_t runtime_ring_size = static_cast<uint32_t>(args.all_gather_operation_attributes.ring_size);
+    const auto runtime_chunked_sliding_layout = ring_joint::build_chunked_sliding_halo_layout(
+        tensor_args.input_q.padded_shape()[2] / tt::constants::TILE_HEIGHT,
+        tensor_args.local_kv_seq_len() / tt::constants::TILE_HEIGHT,
+        args.get_k_chunk_size() / tt::constants::TILE_HEIGHT,
+        args.sliding_window_size.value_or(0),
+        tt::constants::TILE_HEIGHT,
+        runtime_ring_size,
+        values.logical_nt);
+    if (args.sliding_window_size.has_value() && runtime_chunked_sliding_layout.uses_neighbor_halo()) {
+        // Chunked sliding uses one cyclic predecessor halo, even though the
+        // generic chunked work mask can contain several dense ring phases.
+        // The descriptor-create path narrows this per core; the cache-hit
+        // scalar override must not restore the dense mask or readers wait for
+        // halo signals that the one-hop transport intentionally never emits.
+        const RingWritePlan ring_write_plan = build_ring_write_plan(args, tensor_args, mesh_dispatch_coordinate);
+        const uint32_t predecessor = (ring_write_plan.device_index + runtime_ring_size - 1) % runtime_ring_size;
+        RingIdSequencer seq(
+            ring_write_plan.device_index,
+            runtime_ring_size,
+            ring_write_plan.backward_writes_expected,
+            ring_write_plan.forward_writes_expected);
+        auto noop_sync = [](uint32_t, uint32_t) {};
+        reader_active_ring_iter_mask = 0;
+        for (uint32_t ring_iter = 0; ring_iter < runtime_ring_size; ++ring_iter) {
+            if (seq.get_next_ring_id(noop_sync) == predecessor) {
+                reader_active_ring_iter_mask = 1u << ring_iter;
+                break;
+            }
+        }
+        TT_FATAL(reader_active_ring_iter_mask != 0, "Chunked sliding predecessor is absent from the ring work plan");
+
+        // logical_n/kv_actual_isl are runtime-patched and excluded from the program hash. For
+        // compact chunked sliding they also choose which cache-group tail the one-hop gather reads.
+        // Relocate every per-link reader/writer slice from the descriptor's previous group to the
+        // current group. Reader descriptor field 7 remains its indexed-cache batch base; the writer
+        // does not use that field for batching, so compact gathers carry their runtime-patchable source
+        // origin there without changing the trailing fabric/signaler runtime-argument ABI.
+        const uint32_t runtime_tail_start_Ht =
+            runtime_chunked_sliding_layout.send_tail_start_tile(ring_write_plan.device_index);
+        // Legacy backward workers send toward the logical next device, which is the only direction
+        // used by chunked sliding's cyclic predecessor exchange.
+        auto& reader_grid_args = GetRuntimeArgs(program, kAllGatherReaderBackwardKernelIndex);
+        auto& writer_grid_args = GetRuntimeArgs(program, kAllGatherWriterBackwardKernelIndex);
+        TT_FATAL(reader_grid_args.size() == writer_grid_args.size(), "Directional gather runtime grids disagree");
+        for (uint32_t x = 0; x < reader_grid_args.size(); ++x) {
+            TT_FATAL(
+                reader_grid_args[x].size() == writer_grid_args[x].size(),
+                "Directional gather runtime grid columns disagree");
+            for (uint32_t y = 0; y < reader_grid_args[x].size(); ++y) {
+                auto& reader_args = reader_grid_args[x][y];
+                auto& writer_args = writer_grid_args[x][y];
+                if (reader_args.size() == 0 && writer_args.size() == 0) {
+                    continue;
+                }
+                TT_FATAL(
+                    reader_args.size() != 0 && writer_args.size() != 0, "Directional gather worker pair is incomplete");
+                for (uint32_t in = 0; in < num_ag_inputs; ++in) {
+                    const uint32_t reader_base =
+                        ag_rt::kReaderRuntimeArgHeaderCount + in * ag_rt::kTensorDescriptorFieldCount;
+                    const uint32_t writer_base =
+                        ag_rt::kWriterRuntimeArgHeaderCount + in * ag_rt::kTensorDescriptorFieldCount;
+                    const uint32_t writer_origin_idx = writer_base + ag_rt::kInputBatchBaseFieldOffset;
+                    TT_FATAL(
+                        writer_args.size() > writer_origin_idx, "Directional gather writer descriptor is incomplete");
+                    const uint32_t previous_tail_start_Ht = writer_args[writer_origin_idx];
+                    const auto relocate_descriptor = [&](auto& args, uint32_t descriptor_base) {
+                        const uint32_t wt_idx = descriptor_base + ag_rt::kInputTensorWtFieldOffset;
+                        const uint32_t start_idx = descriptor_base + ag_rt::kInputTileIdStartFieldOffset;
+                        const uint32_t end_idx = descriptor_base + ag_rt::kInputTileIdEndFieldOffset;
+                        TT_FATAL(args.size() > end_idx, "Directional gather tensor descriptor is incomplete");
+                        const uint32_t input_Wt = args[wt_idx];
+                        const int64_t page_delta =
+                            (static_cast<int64_t>(runtime_tail_start_Ht) - previous_tail_start_Ht) * input_Wt;
+                        const int64_t relocated_start = static_cast<int64_t>(args[start_idx]) + page_delta;
+                        const int64_t relocated_end = static_cast<int64_t>(args[end_idx]) + page_delta;
+                        TT_FATAL(
+                            relocated_start >= 0 && relocated_end >= relocated_start,
+                            "Invalid cached directional gather relocation: previous_start_Ht={}, "
+                            "runtime_start_Ht={}, input_Wt={}, old_pages=[{}, {}), new_pages=[{}, {})",
+                            previous_tail_start_Ht,
+                            runtime_tail_start_Ht,
+                            input_Wt,
+                            args[start_idx],
+                            args[end_idx],
+                            relocated_start,
+                            relocated_end);
+                        args[start_idx] = static_cast<uint32_t>(relocated_start);
+                        args[end_idx] = static_cast<uint32_t>(relocated_end);
+                    };
+                    if (previous_tail_start_Ht != runtime_tail_start_Ht) {
+                        relocate_descriptor(reader_args, reader_base);
+                        relocate_descriptor(writer_args, writer_base);
+                    }
+                    writer_args[writer_origin_idx] = runtime_tail_start_Ht;
+                }
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord core = {i % layout.grid_size.x, i / layout.grid_size.x};
 
@@ -589,7 +778,7 @@ void apply_ring_joint_scalar_runtime_args(
         write_runtime_arg(
             reader_args,
             layout.reader_active_ring_iter_mask,
-            values.active_ring_iter_mask,
+            reader_active_ring_iter_mask,
             "reader.active_ring_iter_mask");
 
         auto& writer_args = GetRuntimeArgs(program, kWriterKernelIndex, core);
@@ -713,6 +902,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const auto& gathered_input_tensor_k = tensor_args.gathered_k;
     const auto& gathered_input_tensor_v =
         tensor_args.gathered_v.has_value() ? tensor_args.gathered_v.value() : gathered_input_tensor_k;
+    const auto& attention_sink = tensor_args.attention_sink;
+    const bool use_attention_sink = attention_sink.has_value();
 
     auto& output_tensor = output_tensors[RING_JOINT_SDPA_OUTPUT_IDX];
     auto& joint_output_tensor = output_tensors[RING_JOINT_SDPA_JOINT_OUTPUT_IDX];
@@ -788,7 +979,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t q_local_padded_N = q_shape[2];
     const uint32_t kv_local_padded_N = tensor_args.local_kv_seq_len();
     const uint32_t ring_size = static_cast<uint32_t>(args.all_gather_operation_attributes.ring_size);
-    const uint32_t padded_N = k_shape[2];
+    const uint32_t gathered_padded_N = k_shape[2];
+    const uint32_t global_padded_N = kv_local_padded_N * ring_size;
+    const bool compact_sliding_buffer = args.sliding_window_size.has_value() && gathered_padded_N < global_padded_N;
+    const uint32_t padded_N = compact_sliding_buffer ? global_padded_N : gathered_padded_N;
     const uint32_t kv_cache_batch_idx = args.kv_cache_batch_idx.value_or(0);
     const uint32_t L = has_joint_tensors ? joint_tensor_q->logical_shape()[2] : 0;
     const uint32_t vDH = tensor_args.v_head_dim(args.latent_v_head_dim);
@@ -798,6 +992,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t q_local_padded_Nt = q_local_padded_N / tt::constants::TILE_HEIGHT;
     const uint32_t kv_local_padded_Nt = kv_local_padded_N / tt::constants::TILE_HEIGHT;
     const uint32_t padded_Nt = padded_N / tt::constants::TILE_HEIGHT;
+    const uint32_t gathered_padded_Nt = gathered_padded_N / tt::constants::TILE_HEIGHT;
     // Find unpadded sequence lengths in tiles
     const uint32_t Lt = tt::div_up(L, tt::constants::TILE_HEIGHT);
     const uint32_t DHt = DH / tt::constants::TILE_WIDTH;
@@ -829,7 +1024,45 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // prefill supersedes it via absolute-coords stamps). Both are derived once in build_runtime_plan.
     const bool kernel_chunked = runtime_plan.kernel_chunked;
     const bool kernel_is_causal = runtime_plan.kernel_is_causal;
-    const bool diag_tile_enabled = args.is_causal || kernel_chunked;
+    const uint32_t sliding_window_size = args.sliding_window_size.value_or(0);
+    const bool has_sliding_window = sliding_window_size > 0;
+    // Calibration-only selector for measuring the pre-halo dense collective on the exact same
+    // checkout and tensor geometry. The caller must provide full-sequence gathered buffers; the
+    // selector is host-only and therefore must be changed only between separate test processes.
+    const bool force_sliding_dense_fallback = tt::parse_env<bool>("TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK", false);
+    const ring_joint::SlidingHaloLayout sliding_halo_layout = ring_joint::build_sliding_halo_layout(
+        kv_local_padded_Nt, Sk_chunk_t, sliding_window_size, tt::constants::TILE_HEIGHT, ring_size);
+    const ring_joint::ChunkedSlidingHaloLayout chunked_sliding_halo_layout =
+        ring_joint::build_chunked_sliding_halo_layout(
+            q_local_padded_Nt,
+            kv_local_padded_Nt,
+            Sk_chunk_t,
+            sliding_window_size,
+            tt::constants::TILE_HEIGHT,
+            ring_size,
+            logical_nt);
+    const bool sliding_uses_dense_fallback =
+        kernel_chunked ? chunked_sliding_halo_layout.uses_dense_fallback : sliding_halo_layout.uses_dense_fallback;
+    const uint32_t sliding_halo_tile_rows =
+        kernel_chunked ? chunked_sliding_halo_layout.halo_tile_rows : sliding_halo_layout.halo_tile_rows;
+    const bool use_directional_sliding_halo =
+        has_sliding_window && !force_sliding_dense_fallback &&
+        (kernel_chunked ? chunked_sliding_halo_layout.uses_neighbor_halo() : !sliding_uses_dense_fallback);
+    const bool use_compact_sliding_halo = use_directional_sliding_halo && compact_sliding_buffer;
+    TT_FATAL(
+        !force_sliding_dense_fallback || !compact_sliding_buffer,
+        "TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK requires full-sequence gathered K/V buffers");
+    TT_FATAL(
+        !compact_sliding_buffer || use_directional_sliding_halo,
+        "Compact sliding K/V buffers require neighbor-halo geometry; gathered rows={}, global rows={}",
+        gathered_padded_N,
+        global_padded_N);
+    TT_FATAL(
+        !use_compact_sliding_halo || gathered_padded_Nt >= 2 * sliding_halo_tile_rows,
+        "Compact sliding K/V buffer has {} tile rows but requires at least {}",
+        gathered_padded_Nt,
+        2 * sliding_halo_tile_rows);
+    const bool diag_tile_enabled = (args.is_causal || kernel_chunked) && !has_sliding_window;
 
     // Lightweight mask: needed when any K/joint dimension has padding, or when causal/chunked
     // masking is active.
@@ -842,15 +1075,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const bool global_n_has_padding = (compile_time_logical_n % (Sk_chunk_t * tt::constants::TILE_HEIGHT)) != 0;
     const bool joint_has_padding = L > 0 && (L % (Sk_chunk_t * tt::constants::TILE_HEIGHT)) != 0;
     const bool needs_lightweight_mask =
-        (local_n_has_padding || global_n_has_padding || joint_has_padding) || diag_tile_enabled;
+        (local_n_has_padding || global_n_has_padding || joint_has_padding) || diag_tile_enabled || has_sliding_window;
 
     // Partial tile support when padding boundary falls inside a tile.
     const uint32_t joint_l_partial_col = L % tt::constants::TILE_HEIGHT;
     const uint32_t partial_mask_tiles =
         (compile_time_global_n_partial_col != 0 ? 1 : 0) + (joint_l_partial_col != 0 ? 1 : 0);
-    const uint32_t causal_diag_tiles = diag_tile_enabled ? 1 : 0;
-    // Single CB holds: 1 neginf tile + optional causal diagonal + up to 2 partial mask tiles
-    const uint32_t total_lightweight_mask_tiles = 1 + causal_diag_tiles + partial_mask_tiles;
+    const uint32_t edge_mask_tiles = has_sliding_window ? kSlidingWindowEdgeTiles : (diag_tile_enabled ? 1 : 0);
+    // Single CB holds neginf, either the causal diagonal or sliding edge palette, and partial masks.
+    const uint32_t total_lightweight_mask_tiles = 1 + edge_mask_tiles + partial_mask_tiles;
 
     const uint32_t num_local_q_chunks = tt::div_up(q_local_padded_N, q_chunk_size);
     const uint32_t num_joint_q_chunks = tt::div_up(L, q_chunk_size);
@@ -1136,11 +1369,63 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t compile_time_single_valid_kv_chunk_mask = kv_pad_rotation_enabled ? 0 : single_valid_kv_chunk_mask;
     const KVPadQMapping compile_time_kv_pad_q_mapping = kv_pad_rotation_enabled ? KVPadQMapping{} : kv_pad_q_mapping;
 
+    if (use_directional_sliding_halo && !kernel_chunked) {
+        RingIdSequencer seq(
+            device_index, ring_size, ring_write_plan.backward_writes_expected, ring_write_plan.forward_writes_expected);
+        auto noop_sync = [](uint32_t, uint32_t) {};
+        for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
+            const uint32_t ring_id = seq.get_next_ring_id(noop_sync);
+            if (((active_ring_iter_mask >> ring_iter) & 1u) == 0 || ring_id == device_index) {
+                continue;
+            }
+            TT_FATAL(
+                ring_id + 1 == device_index || ring_id == device_index + 1,
+                "Sliding halo work plan selected non-neighbor ring_id={} for device={} (active mask=0x{:x})",
+                ring_id,
+                device_index,
+                active_ring_iter_mask);
+        }
+    }
+
+    const uint32_t q_heads_per_kv = NH / NHK;
+    // Debug/calibration selector used by the device traffic test to measure the independent-reader
+    // fallback against the grouped sliding specialization on identical geometry. It is deliberately
+    // host-only: the selected value becomes ordinary compile-time kernel arguments.
+    const bool force_sliding_gqa_independent =
+        tt::parse_env<bool>("TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT", false);
+    const bool force_sliding_gqa_same_core = tt::parse_env<bool>("TT_RING_JOINT_FORCE_SLIDING_GQA_SAME_CORE", false);
+    TT_FATAL(
+        !(force_sliding_gqa_independent && force_sliding_gqa_same_core),
+        "TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT and TT_RING_JOINT_FORCE_SLIDING_GQA_SAME_CORE are mutually "
+        "exclusive");
+    const bool sliding_gqa_schedule_candidate = ring_joint::can_use_sliding_gqa_group_schedule(
+        has_sliding_window, gqa_grouped_kv, B, NHK, force_sliding_gqa_independent);
+    // For long sliding sequences, schedule (Q chunk, Q head) rather than (Q head, Q chunk),
+    // so one core can recycle the same two-chunk K/V window across every head in the GQA group.
+    // Keep short sequences on grouped multicast: they do not contain enough complete groups to
+    // occupy the grid with one whole GQA group per core.
+    const uint32_t sliding_gqa_group_count = B * NHK * num_q_chunks;
+    const bool sliding_gqa_same_core = ring_joint::use_sliding_gqa_same_core(
+        sliding_gqa_schedule_candidate,
+        q_heads_per_kv,
+        sliding_gqa_group_count,
+        num_cores,
+        force_sliding_gqa_same_core);
+    const std::vector<ring_joint::SlidingGQAGroupBlock> sliding_gqa_group_blocks =
+        sliding_gqa_schedule_candidate && !sliding_gqa_same_core
+            ? ring_joint::build_sliding_gqa_group_blocks(grid_size.x, grid_size.y, q_heads_per_kv)
+            : std::vector<ring_joint::SlidingGQAGroupBlock>{};
+    const bool sliding_gqa_block_schedule = !sliding_gqa_group_blocks.empty() && B <= sliding_gqa_group_blocks.size();
+
     // Cores actually issuing Q reads. When the flat q-chunk distribution is smaller
     // than the grid the trailing cores get zero work; zigzag distributes pairs, so
     // the unit count is total_pairs = all_heads_num_q_chunks / 2.
-    const uint32_t num_active_cores = enable_zigzag_balancing ? std::min(num_cores, all_heads_num_q_chunks / 2)
-                                                              : std::min(num_cores, all_heads_num_q_chunks);
+    const uint32_t num_active_cores =
+        sliding_gqa_same_core ? std::min(num_cores, B * NH * num_q_chunks)
+        : sliding_gqa_block_schedule
+            ? std::min(all_heads_num_q_chunks, static_cast<uint32_t>(sliding_gqa_group_blocks.size()) * q_heads_per_kv)
+        : enable_zigzag_balancing ? std::min(num_cores, all_heads_num_q_chunks / 2)
+                                  : std::min(num_cores, all_heads_num_q_chunks);
 
     std::vector<uint32_t> reader_compile_time_args = {
         B,
@@ -1176,6 +1461,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         compile_time_active_ring_iter_mask,
         NHV,
         static_cast<uint32_t>(v_shares_k_buffer),
+        static_cast<uint32_t>(use_attention_sink),
+        sliding_window_size,
+        gathered_padded_Nt,
+        static_cast<uint32_t>(use_compact_sliding_halo),
     };
 
     TensorAccessorArgs(input_tensor_q.buffer()).append_to(reader_compile_time_args);
@@ -1188,6 +1477,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         TensorAccessorArgs(joint_tensor_k->buffer()).append_to(reader_compile_time_args);
         TensorAccessorArgs(joint_tensor_v->buffer()).append_to(reader_compile_time_args);
     }
+    TensorAccessorArgs(attention_sink.has_value() ? attention_sink->buffer() : nullptr)
+        .append_to(reader_compile_time_args);
 
     /**
      * Create semaphores used for L1-L1 store-and-forward of KV between cores.
@@ -1297,6 +1588,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         compile_time_active_ring_iter_mask,
         compile_time_last_active_ring_iter,
         compile_time_single_valid_kv_chunk_mask,
+        sliding_window_size,
     };
 
     TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
@@ -1352,7 +1644,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         compile_time_kv_pad_q_mapping.q_valid_tile_count,
         compile_time_active_ring_iter_mask,
         compile_time_last_active_ring_iter,
-        static_cast<uint32_t>(v_shares_k_buffer)};
+        static_cast<uint32_t>(v_shares_k_buffer),
+        static_cast<uint32_t>(use_attention_sink),
+        sliding_window_size};
 
     std::map<std::string, std::string> defines;
     defines["STATS_GRANULARITY"] = std::to_string(stats_granularity);
@@ -1361,6 +1655,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     defines["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    defines["SLIDING_GQA_SAME_CORE"] = sliding_gqa_same_core ? "1" : "0";
 
     // NOTE: CreateKernel calls are deferred until after chain construction so that
     // the mcast_enabled compile-time arg can be determined first.
@@ -1427,10 +1722,21 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t cb_mask_in =
         needs_lightweight_mask ? allocate_tile_cb(total_lightweight_mask_tiles, mask_tile_size, mask_df) : inactive_cb;
 
+    // Non-sliding readers expand one per-head tile to one tile per Q row. Sliding compute
+    // broadcasts the scalar directly and therefore keeps only the original tile.
+    // Alias a valid CB while disabled so compile-time tile-size queries remain valid;
+    // sink producer/consumer code is removed by if constexpr in that specialization.
+    const uint32_t cb_attention_sink = [&]() {
+        if (!use_attention_sink) {
+            return cb_q_in;
+        }
+        const tt::DataFormat sink_df = tt::tt_metal::datatype_to_dataformat_converter(attention_sink.value().dtype());
+        const uint32_t sink_tiles = has_sliding_window ? 1 : Sq_chunk_t;
+        return allocate_tile_cb(sink_tiles, tt::tile_size(sink_df), sink_df);
+    }();
+
     const uint32_t cb_scale_in = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
     const uint32_t cb_identity_scale_in = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
-    const uint32_t cb_stats_in = allocate_tile_cb(statistics_tiles, im_tile_size, im_df);
-    const uint32_t cb_prev_out = allocate_tile_cb(out_im_tiles, out_tile_size, out_df);
     const uint32_t cb_col_identity = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
 
     const uint32_t cb_qk_im = allocate_tile_cb(qk_tiles, im_tile_size, im_df);
@@ -1443,7 +1749,17 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t cb_exp_max_diff = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
 
     const uint32_t cb_out = allocate_tile_cb(out0_t, out_tile_size, out_df);
-    const uint32_t cb_stats_out = allocate_tile_cb(statistics_tiles, im_tile_size, im_df);
+
+    // Sliding folds every local/halo K/V range into one final pass per Q, so it never saves
+    // or restores accumulators through DRAM. Keep valid, format-compatible CB indices in the
+    // compile-time ABI without reserving separate L1 storage for those unreachable paths.
+    const bool needs_dram_accumulator_staging = !has_sliding_window;
+    const uint32_t cb_stats_in =
+        needs_dram_accumulator_staging ? allocate_tile_cb(statistics_tiles, im_tile_size, im_df) : cb_max_A;
+    const uint32_t cb_prev_out =
+        needs_dram_accumulator_staging ? allocate_tile_cb(out_im_tiles, out_tile_size, out_df) : cb_out;
+    const uint32_t cb_stats_out =
+        needs_dram_accumulator_staging ? allocate_tile_cb(statistics_tiles, im_tile_size, im_df) : cb_max_B;
 
     // Streaming compute v2: 1-tile recip scratch CB for normalize_row_streaming.
     // cb_scale_in is live in ring joint, so streaming uses a dedicated scratch CB.
@@ -1453,9 +1769,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // cb_sum_out = compute pushes sum for writer to save to DRAM.
     // cb_sum_in = writer pushes restored sum from DRAM for compute to read.
     const uint32_t cb_sum_out =
-        use_streaming_compute ? allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df) : inactive_cb;
+        use_streaming_compute
+            ? (needs_dram_accumulator_staging ? allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df)
+                                              : cb_sum_A)
+            : inactive_cb;
     const uint32_t cb_sum_in =
-        use_streaming_compute ? allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df) : inactive_cb;
+        use_streaming_compute
+            ? (needs_dram_accumulator_staging ? allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df)
+                                              : cb_sum_B)
+            : inactive_cb;
 
     // Signal CB: compute signals writer when last K-chunk starts.
     // 1 page suffices: writer pops during SALAD before compute pushes the next Q's signal.
@@ -1468,19 +1790,22 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         cb_stats_in, cb_prev_out, cb_col_identity, cb_recip_scratch, cb_sum_out,     cb_sum_in,
         cb_signal,   cb_out,      cb_stats_out,    cb_qk_im,         cb_out_im_A,    cb_out_im_B,
         cb_max_A,    cb_max_B,    cb_sum_A,        cb_sum_B,         cb_exp_max_diff};
-    const std::vector<uint32_t> reader_cb_compile_time_args = {cb_q_in, cb_k_in, cb_v_in};
+    const std::vector<uint32_t> reader_cb_compile_time_args = {cb_q_in, cb_k_in, cb_v_in, cb_attention_sink};
     reader_compile_time_args.insert(
         reader_compile_time_args.end(), reader_cb_compile_time_args.begin(), reader_cb_compile_time_args.end());
     writer_compile_time_args.insert(
         writer_compile_time_args.end(), cb_compile_time_args.begin(), cb_compile_time_args.end());
+    auto compute_cb_compile_time_args = cb_compile_time_args;
+    compute_cb_compile_time_args.push_back(cb_attention_sink);
     compute_compile_time_args.insert(
-        compute_compile_time_args.end(), cb_compile_time_args.begin(), cb_compile_time_args.end());
+        compute_compile_time_args.end(), compute_cb_compile_time_args.begin(), compute_cb_compile_time_args.end());
 
     auto* const q_buf = input_tensor_q.buffer();
     auto* const k_buf = input_tensor_k.buffer();
     auto* const v_buf = input_tensor_v.buffer();
     auto* const gathered_k_buf = gathered_input_tensor_k.buffer();
     auto* const gathered_v_buf = gathered_input_tensor_v.buffer();
+    auto* const attention_sink_buf = attention_sink.has_value() ? attention_sink->buffer() : nullptr;
     auto* const out_buf = output_tensor.buffer();
     auto* const joint_out_buf = joint_output_tensor.buffer();
     auto* const stats_buf = stats_output_tensor.buffer();
@@ -1596,48 +1921,141 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         return std::tuple<uint32_t, uint32_t, uint32_t>{batch, head, q_chunk};
     };
 
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        CoreCoord core = {i % grid_size.x, i / grid_size.x};
-        uint32_t chunk_count = base_chunks_per_core + ((i < cores_doing_extra_work) ? extra_chunks_per_core : 0);
-        if (next_global_chunk >= total_q_chunks) {
-            chunk_count = 0;
-        } else if (chunk_count > total_q_chunks - next_global_chunk) {
-            chunk_count = total_q_chunks - next_global_chunk;
+    if (sliding_gqa_same_core) {
+        // Evenly distribute the group-major Q-work stream.  A core boundary may split a GQA
+        // group, costing one extra K/V read for that segment, but this avoids the 16/24 work-item
+        // imbalance produced by assigning only complete ratio-8 groups on the production grid.
+        const uint32_t total_retained_q_work = B * NH * num_q_chunks;
+        const auto retained_ranges = ring_joint::distribute_sliding_gqa_retained_work(total_retained_q_work, num_cores);
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            auto& work = core_work.at(i);
+            work.logical_core = CoreCoord{i % grid_size.x, i / grid_size.x};
+            work.physical_core = device->worker_core_from_logical_core(work.logical_core);
+            if (i >= retained_ranges.size()) {
+                continue;
+            }
+            const auto& range = retained_ranges.at(i);
+            work.global_q_start = range.start;
+            work.global_q_count = range.count;
+            for (uint32_t flat_q = range.start; flat_q < range.start + range.count; ++flat_q) {
+                const uint32_t group = flat_q / q_heads_per_kv;
+                const uint32_t batch = group / (NHK * num_q_chunks);
+                const uint32_t group_in_batch = group % (NHK * num_q_chunks);
+                const uint32_t kv_head = group_in_batch / num_q_chunks;
+                const uint32_t q_chunk = group_in_batch % num_q_chunks;
+                const uint32_t head = kv_head * q_heads_per_kv + flat_q % q_heads_per_kv;
+                work.head_work.push_back(CoreHeadWork{
+                    .batch = batch,
+                    .head = head,
+                    .q_chunk_start = q_chunk,
+                    .q_chunk_count = 1,
+                });
+            }
+        }
+        TT_FATAL(
+            retained_ranges.empty() ||
+                retained_ranges.back().start + retained_ranges.back().count == total_retained_q_work,
+            "Same-core sliding GQA assigned an incomplete retained-work stream");
+    } else if (sliding_gqa_block_schedule) {
+        // Every compact block processes one Q-chunk interval across all heads in the GQA group.
+        // Blocks contain exactly q_heads_per_kv cores, so every multicast participant has real,
+        // phase-identical work and no padded handshake is required.
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            auto& work = core_work.at(i);
+            work.logical_core = CoreCoord{i % grid_size.x, i / grid_size.x};
+            work.physical_core = device->worker_core_from_logical_core(work.logical_core);
         }
 
-        auto& work = core_work.at(i);
-        work.logical_core = core;
-        work.physical_core = device->worker_core_from_logical_core(core);
-        work.global_q_start = next_global_chunk;
-        work.global_q_count = chunk_count;
-
-        uint32_t remaining = chunk_count;
-        uint32_t flat_chunk = next_global_chunk;
-        while (remaining > 0) {
-            auto [batch_idx, head_idx, q_chunk_idx] = decode_flat_chunk(flat_chunk);
-            uint32_t chunk_capacity_in_head = num_q_chunks - q_chunk_idx;
-            uint32_t chunk_take = std::min(remaining, chunk_capacity_in_head);
-
-            work.head_work.push_back(CoreHeadWork{
-                .batch = batch_idx,
-                .head = head_idx,
-                .q_chunk_start = q_chunk_idx,
-                .q_chunk_count = chunk_take,
-            });
-
-            if (!head_segments.empty()) {
-                uint32_t head_id = (batch_idx * NH) + head_idx;
-                if (head_id < head_segments.size()) {
-                    head_segments[head_id].push_back(HeadSegmentRef{
-                        .core_idx = i, .head_work_index = static_cast<uint32_t>(work.head_work.size() - 1)});
+        const auto sliding_gqa_work = ring_joint::distribute_sliding_gqa_q_chunks_by_batch(
+            num_q_chunks, B, static_cast<uint32_t>(sliding_gqa_group_blocks.size()));
+        TT_FATAL(
+            sliding_gqa_work.size() == sliding_gqa_group_blocks.size(),
+            "Sliding GQA has {} blocks but {} batch work ranges",
+            sliding_gqa_group_blocks.size(),
+            sliding_gqa_work.size());
+        std::vector<uint32_t> batch_q_ends(B, 0);
+        for (uint32_t block_index = 0; block_index < sliding_gqa_group_blocks.size(); ++block_index) {
+            const auto& block = sliding_gqa_group_blocks[block_index];
+            const auto group_work = sliding_gqa_work[block_index];
+            const auto q_range = group_work.q_chunks;
+            uint32_t head = 0;
+            for (uint32_t dy = 0; dy < block.height; ++dy) {
+                for (uint32_t dx = 0; dx < block.width; ++dx, ++head) {
+                    const uint32_t col = block.x + dx;
+                    const uint32_t row = block.y + dy;
+                    const uint32_t i = row * grid_size.x + col;
+                    auto& work = core_work.at(i);
+                    TT_FATAL(
+                        work.global_q_count == 0, "Overlapping sliding GQA blocks assigned core ({},{})", col, row);
+                    work.global_q_start = group_work.batch * NH * num_q_chunks + head * num_q_chunks + q_range.start;
+                    work.global_q_count = q_range.count;
+                    if (q_range.count > 0) {
+                        work.head_work.push_back(CoreHeadWork{
+                            .batch = group_work.batch,
+                            .head = head,
+                            .q_chunk_start = q_range.start,
+                            .q_chunk_count = q_range.count,
+                        });
+                        head_segments[head].push_back(HeadSegmentRef{.core_idx = i, .head_work_index = 0});
+                    }
                 }
             }
-
-            remaining -= chunk_take;
-            flat_chunk += chunk_take;
+            TT_FATAL(
+                head == q_heads_per_kv, "Sliding GQA block has {} participants, expected {}", head, q_heads_per_kv);
+            batch_q_ends[group_work.batch] = q_range.start + q_range.count;
         }
+        for (uint32_t batch = 0; batch < B; ++batch) {
+            TT_FATAL(
+                batch_q_ends[batch] == num_q_chunks,
+                "Sliding GQA batch {} assigned {} of {} Q chunks",
+                batch,
+                batch_q_ends[batch],
+                num_q_chunks);
+        }
+    } else {
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            CoreCoord core = {i % grid_size.x, i / grid_size.x};
+            uint32_t chunk_count = base_chunks_per_core + ((i < cores_doing_extra_work) ? extra_chunks_per_core : 0);
+            if (next_global_chunk >= total_q_chunks) {
+                chunk_count = 0;
+            } else if (chunk_count > total_q_chunks - next_global_chunk) {
+                chunk_count = total_q_chunks - next_global_chunk;
+            }
 
-        next_global_chunk += chunk_count;
+            auto& work = core_work.at(i);
+            work.logical_core = core;
+            work.physical_core = device->worker_core_from_logical_core(core);
+            work.global_q_start = next_global_chunk;
+            work.global_q_count = chunk_count;
+
+            uint32_t remaining = chunk_count;
+            uint32_t flat_chunk = next_global_chunk;
+            while (remaining > 0) {
+                auto [batch_idx, head_idx, q_chunk_idx] = decode_flat_chunk(flat_chunk);
+                uint32_t chunk_capacity_in_head = num_q_chunks - q_chunk_idx;
+                uint32_t chunk_take = std::min(remaining, chunk_capacity_in_head);
+
+                work.head_work.push_back(CoreHeadWork{
+                    .batch = batch_idx,
+                    .head = head_idx,
+                    .q_chunk_start = q_chunk_idx,
+                    .q_chunk_count = chunk_take,
+                });
+
+                if (!head_segments.empty()) {
+                    uint32_t head_id = (batch_idx * NH) + head_idx;
+                    if (head_id < head_segments.size()) {
+                        head_segments[head_id].push_back(HeadSegmentRef{
+                            .core_idx = i, .head_work_index = static_cast<uint32_t>(work.head_work.size() - 1)});
+                    }
+                }
+
+                remaining -= chunk_take;
+                flat_chunk += chunk_take;
+            }
+
+            next_global_chunk += chunk_count;
+        }
     }
 
     // Helper: build a linear chain from sorted (core_idx, q_chunk_count) pairs.
@@ -1688,27 +2106,93 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         return true;
     };
 
-    struct RowWideChainMcastSelection {
+    struct ChainMcastSelection {
         uint32_t row = 0;
+        uint32_t participant_cols = 0;
         uint32_t injector_idx = 0;
         uint32_t max_q = 0;
         uint32_t num_receivers = 0;
         CoreCoord injector_physical = CoreCoord{0, 0};
         CoreCoord phys_start = CoreCoord{0, 0};
         CoreCoord phys_end = CoreCoord{0, 0};
+        std::vector<uint32_t> participant_indices;
+    };
+
+    auto select_compact_gqa_mcast = [&](const ring_joint::SlidingGQAGroupBlock& block,
+                                        std::deque<uint32_t>& recent_cols) -> std::optional<ChainMcastSelection> {
+        std::vector<uint32_t> participant_indices;
+        participant_indices.reserve(block.participant_count());
+        uint32_t max_q = 0;
+        for (uint32_t dy = 0; dy < block.height; ++dy) {
+            for (uint32_t dx = 0; dx < block.width; ++dx) {
+                const uint32_t index = (block.y + dy) * grid_size.x + block.x + dx;
+                participant_indices.push_back(index);
+                max_q = std::max(max_q, core_work[index].global_q_count);
+            }
+        }
+        if (max_q == 0) {
+            return std::nullopt;
+        }
+        if (recent_cols.size() >= participant_indices.size()) {
+            recent_cols.pop_front();
+        }
+
+        uint32_t injector_idx = std::numeric_limits<uint32_t>::max();
+        for (const uint32_t index : participant_indices) {
+            if (core_work[index].global_q_count != max_q) {
+                continue;
+            }
+            const uint32_t phys_x = core_work[index].physical_core.x;
+            const bool excluded = std::find(recent_cols.begin(), recent_cols.end(), phys_x) != recent_cols.end();
+            if (!excluded) {
+                injector_idx = index;
+                break;
+            }
+            if (injector_idx == std::numeric_limits<uint32_t>::max()) {
+                injector_idx = index;
+            }
+        }
+        TT_FATAL(
+            injector_idx != std::numeric_limits<uint32_t>::max(),
+            "RingJoint compact GQA mcast failed to find an injector for block ({},{}) {}x{}",
+            block.x,
+            block.y,
+            block.width,
+            block.height);
+        const CoreCoord injector_physical = core_work[injector_idx].physical_core;
+        recent_cols.push_back(injector_physical.x);
+
+        return ChainMcastSelection{
+            .row = block.y,
+            .participant_cols = 0,
+            .injector_idx = injector_idx,
+            .max_q = max_q,
+            .num_receivers = static_cast<uint32_t>(participant_indices.size()) - 1,
+            .injector_physical = injector_physical,
+            .phys_start = device->worker_core_from_logical_core(CoreCoord{block.x, block.y}),
+            .phys_end =
+                device->worker_core_from_logical_core(CoreCoord{block.x + block.width - 1, block.y + block.height - 1}),
+            .participant_indices = std::move(participant_indices),
+        };
     };
 
     // Pick a row-wide multicast injector among max-work cores. The recent-column FIFO spreads injectors across
     // physical X columns for NoC diversity; correctness still requires a max-work injector so padded loops never
     // read K/V beyond the real q-iteration span.
-    auto select_row_wide_chain_mcast =
-        [&](uint32_t row, std::deque<uint32_t>& recent_cols) -> std::optional<RowWideChainMcastSelection> {
-        if (recent_cols.size() >= grid_size.x) {
+    auto select_row_wide_chain_mcast = [&](uint32_t row,
+                                           uint32_t participant_cols,
+                                           std::deque<uint32_t>& recent_cols) -> std::optional<ChainMcastSelection> {
+        TT_FATAL(
+            participant_cols > 0 && participant_cols <= grid_size.x,
+            "Invalid row multicast participant count {} for grid width {}",
+            participant_cols,
+            grid_size.x);
+        if (recent_cols.size() >= participant_cols) {
             recent_cols.pop_front();
         }
 
         uint32_t row_max_q = 0;
-        for (uint32_t col = 0; col < grid_size.x; ++col) {
+        for (uint32_t col = 0; col < participant_cols; ++col) {
             const uint32_t ci = row * grid_size.x + col;
             row_max_q = std::max(row_max_q, core_work[ci].global_q_count);
         }
@@ -1717,7 +2201,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         }
 
         uint32_t injector_idx = std::numeric_limits<uint32_t>::max();
-        for (uint32_t col = 0; col < grid_size.x; ++col) {
+        for (uint32_t col = 0; col < participant_cols; ++col) {
             const uint32_t ci = row * grid_size.x + col;
             if (core_work[ci].global_q_count != row_max_q) {
                 continue;
@@ -1740,24 +2224,24 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         const CoreCoord injector_physical = core_work[injector_idx].physical_core;
         recent_cols.push_back(injector_physical.x);
 
-        return RowWideChainMcastSelection{
+        return ChainMcastSelection{
             .row = row,
+            .participant_cols = participant_cols,
             .injector_idx = injector_idx,
             .max_q = row_max_q,
-            .num_receivers = grid_size.x - 1,
+            .num_receivers = participant_cols - 1,
             .injector_physical = injector_physical,
             .phys_start = device->worker_core_from_logical_core(CoreCoord{0, row}),
-            .phys_end = device->worker_core_from_logical_core(CoreCoord{grid_size.x - 1, row}),
+            .phys_end = device->worker_core_from_logical_core(CoreCoord{participant_cols - 1, row}),
         };
     };
 
-    auto configure_row_wide_chain_mcast = [&](const RowWideChainMcastSelection& selection,
-                                              uint32_t batch,
-                                              uint32_t head,
-                                              std::vector<ChainConfig>& chain_configs,
-                                              std::vector<uint32_t>& chain_max_q) {
-        for (uint32_t col = 0; col < grid_size.x; ++col) {
-            const uint32_t ci = selection.row * grid_size.x + col;
+    auto configure_chain_mcast = [&](const ChainMcastSelection& selection,
+                                     uint32_t batch,
+                                     uint32_t head,
+                                     std::vector<ChainConfig>& chain_configs,
+                                     std::vector<uint32_t>& chain_max_q) {
+        const auto configure_core = [&](uint32_t ci) {
             auto& cfg = chain_configs[ci];
             cfg.participates = true;
             cfg.batch = batch;
@@ -1779,11 +2263,25 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                 cfg.next_core_q_chunks = 0;
             }
             chain_max_q[ci] = selection.max_q;
+        };
+        if (!selection.participant_indices.empty()) {
+            for (const uint32_t ci : selection.participant_indices) {
+                configure_core(ci);
+            }
+        } else {
+            for (uint32_t col = 0; col < selection.participant_cols; ++col) {
+                configure_core(selection.row * grid_size.x + col);
+            }
         }
     };
 
+    // Sliding-window causal attention mirrors the single-chip reader: each core reads only its
+    // own window directly. Per-core K-loop bounds differ, so no store-and-forward chain (unicast
+    // or multicast) may participate in this specialization.
+    const bool enable_kv_chains = !has_sliding_window || sliding_gqa_block_schedule;
+
     // Build head chains for MHA and separate-V shared-K. GQA uses KV-head-grouped chains instead.
-    if (!gqa_grouped_kv) {
+    if (!gqa_grouped_kv && enable_kv_chains) {
         for (uint32_t head_id = 0; head_id < static_cast<uint32_t>(head_segments.size()); ++head_id) {
             const auto& segs = head_segments[head_id];
             if (segs.size() < 2) {
@@ -1992,8 +2490,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     bool gqa_mcast_enabled = false;
     std::string gqa_mcast_fallback_reason;
     std::vector<uint32_t> gqa_chain_max_q(num_cores, 0);  // per-core loop-padding count
-    if (gqa_grouped_kv) {
-        const uint32_t q_heads_per_kv = NH / NHK;
+    if (gqa_grouped_kv && enable_kv_chains) {
         std::vector<std::vector<ChainSegment>> kv_group_segments(B * NHK);
 
         for (uint32_t ci = 0; ci < num_cores; ++ci) {
@@ -2039,12 +2536,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         }
 
         // Production Minimax3 GQA has one local K/V head per chip (B=1, NHK=NHV=1). In that case every
-        // active Q-head core consumes the same K and V chunks, so use row-wide multicast instead of
-        // the store-and-forward grouped chain. Idle cores inside an active row also participate with
-        // padded iterations so the multicast rectangle never writes into a non-participating worker.
-        if (B > 1) {
-            gqa_mcast_fallback_reason = "B > 1 (multi-batch GQA mcast not supported)";
-        } else if (NHK != 1) {
+        // active Q-head core consumes the same K and V chunks, so use compact-group multicast instead
+        // of the store-and-forward grouped chain. Each rectangle contains only real Q-head participants.
+        if (NHK != 1) {
             gqa_mcast_fallback_reason = "NHK != 1 (multi-KV-head GQA mcast not supported)";
         } else if (num_cores < 2) {
             gqa_mcast_fallback_reason = "num_cores < 2";
@@ -2052,16 +2546,14 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             gqa_mcast_fallback_reason = "grid_size.x < 2 (singleton rows)";
         } else {
             std::deque<uint32_t> recent_cols;  // FIFO of <= grid.x-1 most-recent claimed phys_x
-            uint32_t gqa_mcast_rows = 0;
+            uint32_t gqa_mcast_groups = 0;
 
-            for (uint32_t row = 0; row < grid_size.y; ++row) {
-                const std::optional<RowWideChainMcastSelection> selection =
-                    select_row_wide_chain_mcast(row, recent_cols);
+            const auto configure_selection = [&](const std::optional<ChainMcastSelection>& selection, uint32_t batch) {
                 if (!selection.has_value()) {
-                    continue;
+                    return;
                 }
-                configure_row_wide_chain_mcast(*selection, 0, 0, gqa_chain_configs, gqa_chain_max_q);
-                gqa_mcast_rows++;
+                configure_chain_mcast(*selection, batch, 0, gqa_chain_configs, gqa_chain_max_q);
+                gqa_mcast_groups++;
 
                 log_debug(
                     tt::LogOp,
@@ -2075,11 +2567,26 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                     selection->phys_start.y,
                     selection->phys_end.x,
                     selection->phys_end.y);
+            };
+
+            if (sliding_gqa_block_schedule) {
+                const auto sliding_gqa_work = ring_joint::distribute_sliding_gqa_q_chunks_by_batch(
+                    num_q_chunks, B, static_cast<uint32_t>(sliding_gqa_group_blocks.size()));
+                TT_FATAL(sliding_gqa_work.size() == sliding_gqa_group_blocks.size(), "Invalid sliding GQA batch work");
+                for (uint32_t block_index = 0; block_index < sliding_gqa_group_blocks.size(); ++block_index) {
+                    configure_selection(
+                        select_compact_gqa_mcast(sliding_gqa_group_blocks[block_index], recent_cols),
+                        sliding_gqa_work[block_index].batch);
+                }
+            } else {
+                for (uint32_t row = 0; row < grid_size.y; ++row) {
+                    configure_selection(select_row_wide_chain_mcast(row, grid_size.x, recent_cols), 0);
+                }
             }
 
-            gqa_mcast_enabled = gqa_mcast_rows > 0;
+            gqa_mcast_enabled = gqa_mcast_groups > 0;
             if (!gqa_mcast_enabled) {
-                gqa_mcast_fallback_reason = "no active rows";
+                gqa_mcast_fallback_reason = "no active groups";
             }
         }
     }
@@ -2087,7 +2594,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // Build batch chains (K chain): one per batch for shared-K separate-V/latent cases.
     // K is shared across all heads, so all active cores in a batch form one chain.
     // Sorted by physical position for a stable unicast ordering (overwritten by mcast pass if eligible).
-    if (k_uses_batch_chain) {
+    if (k_uses_batch_chain && enable_kv_chains) {
         std::map<uint32_t, std::vector<uint32_t>> batch_to_cores;
         for (uint32_t i = 0; i < num_cores; ++i) {
             if (core_work[i].global_q_count == 0) {
@@ -2124,7 +2631,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     std::string k_mcast_fallback_reason;
     std::vector<uint32_t> k_chain_max_q(num_cores, 0);  // per-core loop-padding count
 
-    if (!k_uses_batch_chain) {
+    if (!k_uses_batch_chain || !enable_kv_chains) {
         // No non-GQA shared-K batch chain to multicast.
     } else if (B > 1) {
         k_mcast_fallback_reason = "B > 1 (multi-batch not supported)";
@@ -2134,13 +2641,14 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         // Each chain would be a singleton (1 core, no sinks) — mcast is degenerate.
         k_mcast_fallback_reason = "grid_size.x < 2 (singleton chains)";
     } else {
-        std::vector<RowWideChainMcastSelection> row_mcast_selections;
+        std::vector<ChainMcastSelection> row_mcast_selections;
         row_mcast_selections.reserve(grid_size.y);
         std::deque<uint32_t> recent_cols;  // FIFO of <= grid.x-1 most-recent claimed phys_x
 
         bool all_chains_picked = true;
         for (uint32_t row = 0; row < grid_size.y; ++row) {
-            const std::optional<RowWideChainMcastSelection> selection = select_row_wide_chain_mcast(row, recent_cols);
+            const std::optional<ChainMcastSelection> selection =
+                select_row_wide_chain_mcast(row, grid_size.x, recent_cols);
             if (!selection.has_value()) {
                 k_mcast_fallback_reason = fmt::format("row {} has no work", row);
                 all_chains_picked = false;
@@ -2153,7 +2661,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             k_mcast_enabled = true;
 
             for (const auto& selection : row_mcast_selections) {
-                configure_row_wide_chain_mcast(selection, 0, 0, batch_chain_configs, k_chain_max_q);
+                configure_chain_mcast(selection, 0, 0, batch_chain_configs, k_chain_max_q);
 
                 log_debug(
                     tt::LogOp,
@@ -2192,7 +2700,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         log_debug(
             tt::LogOp,
             "K/V chain mode: grouped GQA {} (chains={}, participant_cores={}, local_fallback_cores={})",
-            gqa_mcast_enabled ? "mcast" : fmt::format("unicast, {}", gqa_mcast_fallback_reason),
+            enable_kv_chains ? (gqa_mcast_enabled ? "mcast" : fmt::format("unicast, {}", gqa_mcast_fallback_reason))
+                             : "independent per-core sliding reads",
             gqa_grouped_chains,
             gqa_grouped_participant_cores,
             gqa_local_fallback_cores);
@@ -2203,6 +2712,72 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             k_mcast_enabled ? "mcast" : fmt::format("unicast, {}", k_mcast_fallback_reason));
     } else {
         log_debug(tt::LogOp, "K chain mode: head (NHK != 1, {})", head_mcast_enabled ? "mcast" : "unicast");
+    }
+
+    // Each sliding reader waits only for remote owners referenced by its assigned Q chunks.
+    // GQA multicast receivers wait on their injector instead of redundantly waiting on the
+    // fused halo operation themselves. Dense/non-sliding paths retain the device-wide mask.
+    std::vector<uint32_t> reader_active_ring_iter_masks(num_cores, active_ring_iter_mask);
+    if (use_directional_sliding_halo) {
+        for (uint32_t core_index = 0; core_index < num_cores; ++core_index) {
+            const auto& gqa_cfg = gqa_chain_configs[core_index];
+            if (gqa_mcast_enabled && gqa_cfg.participates && !gqa_cfg.is_injector) {
+                reader_active_ring_iter_masks[core_index] = 0;
+                continue;
+            }
+
+            uint32_t remote_source_ring_mask = 0;
+            bool dependencies_valid = true;
+            for (const auto& head_work : core_work[core_index].head_work) {
+                const auto dependencies = ring_joint::build_ring_sliding_q_range_dependencies(
+                    kernel_chunked,
+                    head_work.q_chunk_start,
+                    head_work.q_chunk_count,
+                    Sq_chunk_t,
+                    device_index,
+                    q_local_padded_Nt,
+                    ring_size,
+                    sliding_window_size,
+                    tt::constants::TILE_HEIGHT,
+                    kv_local_padded_Nt,
+                    Sk_chunk_t,
+                    logical_nt);
+                if (!dependencies.valid) {
+                    dependencies_valid = false;
+                    break;
+                }
+                remote_source_ring_mask |= dependencies.remote_source_ring_mask;
+            }
+            if (!dependencies_valid) {
+                continue;
+            }
+
+            uint32_t wait_mask = 0;
+            uint32_t mapped_source_ring_mask = 0;
+            RingIdSequencer seq(
+                device_index,
+                ring_size,
+                ring_write_plan.backward_writes_expected,
+                ring_write_plan.forward_writes_expected);
+            auto noop_sync = [](uint32_t, uint32_t) {};
+            for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
+                const uint32_t ring_id = seq.get_next_ring_id(noop_sync);
+                if (((active_ring_iter_mask >> ring_iter) & 1u) == 0 || ring_id == device_index) {
+                    continue;
+                }
+                if (((remote_source_ring_mask >> ring_id) & 1u) != 0) {
+                    wait_mask |= 1u << ring_iter;
+                    mapped_source_ring_mask |= 1u << ring_id;
+                }
+            }
+            TT_FATAL(
+                mapped_source_ring_mask == remote_source_ring_mask,
+                "Sliding reader core {} needs source mask 0x{:x}, but active halo iterations map only 0x{:x}",
+                core_index,
+                remote_source_ring_mask,
+                mapped_source_ring_mask);
+            reader_active_ring_iter_masks[core_index] = wait_mask;
+        }
     }
 
     // Convert std::map<string,string> defines to KernelDescriptor::Defines vector form.
@@ -2269,6 +2844,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             reader_args.push_back(joint_tensor_k->buffer());
             reader_args.push_back(joint_tensor_v->buffer());
         }
+        reader_args.push_back(attention_sink_buf);
         reader_args.push_back(global_q_start);
         reader_args.push_back(global_q_end);
         reader_args.push_checked(
@@ -2322,7 +2898,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
         reader_args.push_checked(runtime_arg_layout.reader_logical_nt, logical_nt, "reader.logical_nt");
         reader_args.push_checked(
-            runtime_arg_layout.reader_active_ring_iter_mask, active_ring_iter_mask, "reader.active_ring_iter_mask");
+            runtime_arg_layout.reader_active_ring_iter_mask,
+            reader_active_ring_iter_masks[i],
+            "reader.active_ring_iter_mask");
 
         // Inject fused-op synchronization RT args (AllGather) here; it will append to reader_args
         std::vector<uint32_t> reader_signaler_args;
@@ -2401,6 +2979,59 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         all_gather_input_tensors.push_back(input_tensor_v);
         all_gather_output_tensors.push_back(gathered_input_tensor_v);
     }
+    std::optional<RingAttentionDirectionalGatherConfig> directional_gather;
+    if (use_directional_sliding_halo) {
+        if (kernel_chunked) {
+            directional_gather = RingAttentionDirectionalGatherConfig{
+                .send_to_next_start_Ht = chunked_sliding_halo_layout.send_tail_start_tile(device_index),
+                .send_to_next_count_Ht = chunked_sliding_halo_layout.halo_tile_rows,
+                .send_to_next_output_start_Ht = 0,
+                .send_to_previous_start_Ht = 0,
+                .send_to_previous_count_Ht = 0,
+                .send_to_previous_output_start_Ht = 0,
+                .receive_from_previous = true,
+                .receive_from_next = false,
+                .compact_output = use_compact_sliding_halo,
+                .wrap_around = true,
+            };
+            log_debug(
+                tt::LogOp,
+                "Chunked sliding K/V halo: device={}, predecessor={}, tail=[{}, {}), payload_rows={}",
+                device_index,
+                chunked_sliding_halo_layout.predecessor(device_index),
+                directional_gather->send_to_next_start_Ht,
+                directional_gather->send_to_next_start_Ht + directional_gather->send_to_next_count_Ht,
+                directional_gather->send_to_next_count_Ht);
+        } else {
+            directional_gather = RingAttentionDirectionalGatherConfig{
+                .send_to_next_start_Ht = sliding_halo_layout.early_tail_start_tile,
+                .send_to_next_count_Ht =
+                    sliding_halo_layout.sends_early_tail_to_next(device_index) ? sliding_halo_layout.halo_tile_rows : 0,
+                .send_to_next_output_start_Ht = 0,
+                .send_to_previous_start_Ht = sliding_halo_layout.late_tail_start_tile,
+                .send_to_previous_count_Ht = sliding_halo_layout.sends_late_tail_to_previous(device_index)
+                                                 ? sliding_halo_layout.halo_tile_rows
+                                                 : 0,
+                .send_to_previous_output_start_Ht = gathered_padded_Nt / 2,
+                .receive_from_previous = sliding_halo_layout.receives_early_tail_from_previous(device_index),
+                .receive_from_next = sliding_halo_layout.receives_late_tail_from_next(device_index),
+                .compact_output = use_compact_sliding_halo,
+            };
+            log_debug(
+                tt::LogOp,
+                "Sliding K/V halo: device={}, early=[{}, {}), late=[{}, {}), send_next={}, send_previous={}, "
+                "payload_bytes={}",
+                device_index,
+                sliding_halo_layout.early_tail_start_tile,
+                sliding_halo_layout.early_tail_start_tile + sliding_halo_layout.halo_tile_rows,
+                sliding_halo_layout.late_tail_start_tile,
+                sliding_halo_layout.late_tail_start_tile + sliding_halo_layout.halo_tile_rows,
+                directional_gather->send_to_next_count_Ht,
+                directional_gather->send_to_previous_count_Ht,
+                sliding_halo_layout.max_remote_payload_bytes(
+                    device_index, B, NHK, DHt, input_tensor_k.buffer()->page_size(), all_gather_input_tensors.size()));
+        }
+    }
     // Append the all-gather portion to `desc`. Buffer addresses are auto-patched on cache hits; the
     // indexed-mode input_batch_base scalar is re-patched in apply_ring_joint_scalar_runtime_args.
     // The trailing kv_cache_batch_idx makes the gather collect only that cache slot (std::nullopt =>
@@ -2426,7 +3057,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         // Bound the gather to the logical_n-valid prefix at create time so the first (cache-miss)
         // dispatch moves only kv_actual-sized data, not the whole oversized cache. Re-patched per
         // dispatch on cache hits in apply_ring_joint_scalar_runtime_args.
-        compute_gather_valid_Ht(args, tensor_args));
+        compute_gather_valid_Ht(args, tensor_args),
+        directional_gather);
 
     return desc;
 }

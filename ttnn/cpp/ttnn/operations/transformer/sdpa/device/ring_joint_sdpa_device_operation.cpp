@@ -7,6 +7,7 @@
 #include "ttnn/device_operation.hpp"
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/math.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
@@ -61,11 +62,41 @@ int compute_chunked_causal_sdpa_ideal_cycles(
         batch_size, num_heads_q, valid_pairs_per_device, DH, DV, math_fidelity, num_cores);
 }
 
+int compute_sliding_window_sdpa_ideal_cycles(
+    uint32_t batch_size,
+    uint32_t num_heads_q,
+    uint32_t q_rows_per_device,
+    uint32_t ring_size,
+    uint32_t q_global_start,
+    uint32_t window_size,
+    uint32_t DH,
+    uint32_t DV,
+    tt::tt_metal::MathFidelity math_fidelity,
+    int num_cores) {
+    if (ring_size == 0 || num_cores <= 0 || q_rows_per_device == 0 || window_size == 0) {
+        return 0;
+    }
+
+    const uint64_t global_q_rows = static_cast<uint64_t>(q_rows_per_device) * ring_size;
+    const auto valid_pair_prefix = [window_size](uint64_t q_end) -> double {
+        const uint64_t ramp_rows = std::min<uint64_t>(q_end, window_size);
+        const double ramp_pairs = static_cast<double>(ramp_rows) * static_cast<double>(ramp_rows + 1) / 2.0;
+        const double steady_pairs = static_cast<double>(q_end - ramp_rows) * static_cast<double>(window_size);
+        return ramp_pairs + steady_pairs;
+    };
+    const double valid_pairs_global =
+        valid_pair_prefix(static_cast<uint64_t>(q_global_start) + global_q_rows) - valid_pair_prefix(q_global_start);
+    const double valid_pairs_per_device = valid_pairs_global / static_cast<double>(ring_size);
+    return operations::transformer::sdpa::compute_sdpa_ideal_cycles_for_valid_pairs(
+        batch_size, num_heads_q, valid_pairs_per_device, DH, DV, math_fidelity, num_cores);
+}
+
 void validate_ring_joint_all_gather_on_program_cache_miss(
     const ttnn::experimental::prim::RingAttentionAllGatherAsyncParams& operation_attributes,
     const ttnn::experimental::prim::RingAttentionAllGatherAsyncInputs& tensor_args,
     // Single-slot gather writes one cache slot to gathered slot 0, so allow a batch-1 output.
-    bool allow_single_slot_output) {
+    bool allow_single_slot_output,
+    std::optional<uint32_t> compact_gather_dim_minimum) {
     const auto& input_tensors = tensor_args.input_tensor;
     TT_FATAL(
         !input_tensors.empty(), "Error, Input tensor size should be greater than 0 but has {}", input_tensors.size());
@@ -133,15 +164,15 @@ void validate_ring_joint_all_gather_on_program_cache_miss(
             expected_output_shape[operation_attributes.dim] *= operation_attributes.ring_size;
             for (int d = 0; d < static_cast<int>(output_shape.rank()); ++d) {
                 if (d == operation_attributes.dim) {
+                    const uint32_t minimum =
+                        compact_gather_dim_minimum.value_or(static_cast<uint32_t>(expected_output_shape[d]));
                     TT_FATAL(
-                        output_shape[d] >= expected_output_shape[d],
-                        "Output tensor {} gather dim {} too small: got {}, expected >= {} "
-                        "(= input_dim * ring_size {})",
+                        output_shape[d] >= minimum,
+                        "Output tensor {} gather dim {} too small: got {}, expected >= {}",
                         i,
                         d,
                         output_shape[d],
-                        expected_output_shape[d],
-                        operation_attributes.ring_size);
+                        minimum);
                 } else if (allow_single_slot_output && d == 0) {
                     // Single-slot gather targets gathered slot 0: batch-1 expected, full-batch also ok.
                     TT_FATAL(
@@ -242,6 +273,37 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             tensor_args.joint_v.has_value() == has_joint_tensors,
         "Joint tensors must be provided all together or omitted altogether");
 
+    if (tensor_args.attention_sink.has_value()) {
+        const auto& attention_sink = tensor_args.attention_sink.value();
+        TT_FATAL(attention_sink.storage_type() == StorageType::DEVICE, "Attention sink tensor must be on device");
+        TT_FATAL(attention_sink.buffer() != nullptr, "Attention sink tensor must be allocated on device");
+        TT_FATAL(
+            input_tensor_q.device() == attention_sink.device(),
+            "Attention sink must be on the same mesh device as Q/K/V");
+        TT_FATAL(attention_sink.layout() == Layout::TILE, "Attention sink must be tilized");
+        TT_FATAL(
+            attention_sink.dtype() == DataType::BFLOAT16 || attention_sink.dtype() == DataType::BFLOAT8_B ||
+                attention_sink.dtype() == DataType::BFLOAT4_B,
+            "Attention sink must be in BF16, BFP8, or BFP4 dataformat");
+        TT_FATAL(
+            attention_sink.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM, "Attention sink must be in DRAM");
+
+        const auto& sink_shape = attention_sink.logical_shape();
+        const auto& q_shape = input_tensor_q.logical_shape();
+        TT_FATAL(sink_shape.rank() == 4, "Attention sink must have rank 4, got rank {}", sink_shape.rank());
+        TT_FATAL(sink_shape[0] == 1, "Attention sink batch dimension must be 1, got {}", sink_shape[0]);
+        TT_FATAL(
+            sink_shape[1] == q_shape[1],
+            "Attention sink local num_heads must match Q. Got sink: {}, Q: {}",
+            sink_shape[1],
+            q_shape[1]);
+        TT_FATAL(sink_shape[2] == 1, "Attention sink sequence dimension must be 1, got {}", sink_shape[2]);
+        TT_FATAL(sink_shape[3] == 1, "Attention sink hidden dimension must be 1, got {}", sink_shape[3]);
+        TT_FATAL(
+            !get_fp32_dest_acc_en(args.compute_kernel_config),
+            "RingJointSDPA attention_sink requires streaming compute; set fp32_dest_acc_en=false");
+    }
+
     std::vector<Tensor> sdpa_input_tensors = {input_tensor_q, gathered_input_tensor_k};
     if (has_gathered_v) {
         sdpa_input_tensors.push_back(tensor_args.gathered_v.value());
@@ -252,8 +314,17 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         sdpa_input_tensors.push_back(tensor_args.joint_v.value());
     }
 
+    std::optional<uint32_t> compact_gather_dim_minimum;
+    if (args.sliding_window_size.has_value()) {
+        const uint32_t left_window_tokens = args.sliding_window_size.value() - 1;
+        const uint32_t halo_tokens = tt::round_up(left_window_tokens, static_cast<uint32_t>(args.get_k_chunk_size()));
+        compact_gather_dim_minimum = std::max(2 * halo_tokens, static_cast<uint32_t>(tt::constants::TILE_HEIGHT));
+    }
     validate_ring_joint_all_gather_on_program_cache_miss(
-        args.all_gather_operation_attributes, args.all_gather_tensor_args, args.has_indexed_kv_cache());
+        args.all_gather_operation_attributes,
+        args.all_gather_tensor_args,
+        args.has_indexed_kv_cache(),
+        compact_gather_dim_minimum);
 
     // Check that SDPA coregrid does not overlap with AllGather coregrid
     TT_FATAL(args.program_config.has_value(), "Program config must be provided");
@@ -318,7 +389,10 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
     const auto NKH = k_shape[1];
     const auto N_local_q = q_shape[2];
     const auto N_local_kv = tensor_args.local_kv_seq_len();
-    const auto N_global = k_shape[2];
+    const auto gathered_buffer_n = k_shape[2];
+    const auto N_global = args.sliding_window_size.has_value() && gathered_buffer_n < N_local_kv * args.ring_size
+                              ? N_local_kv * args.ring_size
+                              : gathered_buffer_n;
     const auto L = has_joint_tensors ? joint_q_shape[2] : 0;
     const auto DH = q_shape[3];
     const uint32_t v_local_seq =
@@ -327,6 +401,35 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
     auto q_chunk_size = args.get_q_chunk_size();
     auto k_chunk_size = args.get_k_chunk_size();
     const bool has_kv_pad_rotation = args.has_kv_pad_rotation();
+
+    if (args.sliding_window_size.has_value()) {
+        TT_FATAL(args.sliding_window_size.value() > 0, "sliding_window_size must be greater than zero");
+        TT_FATAL(args.is_causal, "Ring sliding-window attention is currently causal-only");
+        TT_FATAL(
+            args.is_balanced || is_chunked,
+            "Ring sliding-window attention requires balanced full prefill or chunked prefill");
+        TT_FATAL(!args.is_cross, "Ring sliding-window attention does not support cross attention");
+        TT_FATAL(L == 0, "Ring sliding-window attention does not support joint tokens");
+        if (is_chunked) {
+            TT_FATAL(!args.is_balanced, "Chunked ring sliding-window attention requires is_balanced=false");
+            TT_FATAL(
+                N_local_q % k_chunk_size == 0,
+                "k_chunk_size must divide the per-device Q slab for chunked sliding attention");
+            TT_FATAL(
+                args.logical_n >= N_local_q * args.ring_size,
+                "Chunked sliding attention requires one complete current Q group");
+            if (args.has_kv_pad_rotation()) {
+                TT_FATAL(
+                    args.logical_n - args.kv_actual_isl.value() == N_local_q * args.ring_size,
+                    "Chunked sliding KV-pad rotation requires the new Q chunk to fill exactly one ring group");
+            }
+        } else {
+            TT_FATAL(args.is_balanced, "Full-prefill ring sliding-window attention requires is_balanced=true");
+            TT_FATAL(
+                (N_local_q / 2) % k_chunk_size == 0,
+                "k_chunk_size must divide each balanced half when sliding_window_size is set");
+        }
+    }
 
     TT_FATAL(!(L != 0 && args.is_causal), "Causality is enabled only for ring attention");
 
@@ -650,6 +753,9 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> RingJointSDPADeviceO
     if (tensor_args.gathered_v.has_value()) {
         input_tensors.emplace_back(tensor_args.gathered_v.value());
     }
+    if (tensor_args.attention_sink.has_value()) {
+        input_tensors.emplace_back(tensor_args.attention_sink.value());
+    }
 
     auto& output_tensor = output_tensors[RING_JOINT_SDPA_OUTPUT_IDX];
     auto arch = output_tensor.storage_type() == StorageType::DEVICE ? output_tensor.device()->arch()
@@ -676,6 +782,29 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> RingJointSDPADeviceO
     const uint32_t L = tensor_args.joint_q.has_value() ? tensor_args.joint_q.value().logical_shape()[2] : 0;
     const uint32_t DH = q_shape[3];
     const uint32_t DV = tensor_args.v_head_dim(args.latent_v_head_dim);
+
+    if (args.sliding_window_size.has_value() && !has_joint_tensors) {
+        const uint32_t q_chunks = tt::div_up(N_local, args.get_q_chunk_size());
+        // Balanced causal scheduling distributes pairs of zigzag-remapped Q chunks over the flat
+        // core list. It is not restricted to an integer number of cores per head.
+        const bool is_chunked = tensor_args.is_chunked();
+        const uint32_t scheduled_q_work = B * NQH * (is_chunked ? q_chunks : tt::div_up(q_chunks, 2u));
+        const uint32_t active_cores = std::min<uint32_t>(grid.x * grid.y, scheduled_q_work);
+        const uint32_t q_global_start =
+            is_chunked ? static_cast<uint32_t>(args.logical_n) - N_local * static_cast<uint32_t>(args.ring_size) : 0;
+        int ideal_cycles = compute_sliding_window_sdpa_ideal_cycles(
+            B,
+            NQH,
+            N_local,
+            static_cast<uint32_t>(args.ring_size),
+            q_global_start,
+            args.sliding_window_size.value(),
+            DH,
+            DV,
+            fidelity,
+            active_cores);
+        return operation::OpPerformanceModelGeneral<Tensors>(input_tensors, output_tensors, ideal_cycles);
+    }
 
     if (args.is_causal && args.has_kv_pad_rotation() && !has_joint_tensors) {
         const uint32_t logical_n = static_cast<uint32_t>(args.logical_n);
@@ -727,7 +856,9 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
     const ttnn::ccl::CoreAllocationStrategy core_allocation_strategy,
     const std::optional<uint32_t> kv_cache_batch_idx,
     const std::optional<uint32_t> kv_actual_isl,
-    const std::optional<uint32_t> latent_v_head_dim) {
+    const std::optional<uint32_t> latent_v_head_dim,
+    const std::optional<ttnn::Tensor>& attention_sink,
+    const std::optional<uint32_t> sliding_window_size) {
     using OperationType = ttnn::prim::RingJointSDPADeviceOperation;
 
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -808,7 +939,8 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
         ccl_core_grid_offset,
         kv_cache_batch_idx,
         kv_actual_isl,
-        latent_v_head_dim.value_or(0));
+        latent_v_head_dim.value_or(0),
+        sliding_window_size);
 
     auto tensor_args = OperationType::tensor_args_t{
         .input_q = input_tensor_q,
@@ -818,7 +950,8 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
         .joint_k = joint_tensor_k,
         .joint_v = joint_tensor_v,
         .gathered_k = persistent_output_buffer_k,
-        .gathered_v = persistent_output_buffer_v};
+        .gathered_v = persistent_output_buffer_v,
+        .attention_sink = attention_sink};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

@@ -12,6 +12,7 @@
 
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sdpa_streaming_qktv.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_utils.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sliding_window_geometry.hpp"
 
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
@@ -21,6 +22,10 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/dataflow/circular_buffer.h"
 #include "tools/profiler/kernel_profiler.hpp"
+
+#ifndef SLIDING_GQA_SAME_CORE
+#define SLIDING_GQA_SAME_CORE 0
+#endif
 
 // Template-driven profiling: MaybeDeviceZoneScopedN(ENABLED, name)
 // When ENABLED=true: RAII profileScope writes timestamps (same as DeviceZoneScopedN)
@@ -695,19 +700,20 @@ template <
     uint32_t normalized_out_cb,
     uint32_t scale_fp32 = 0,
     bool use_attention_sink = false,
-    uint32_t cb_attention_sink = INVALID_CB>
+    uint32_t cb_attention_sink = INVALID_CB,
+    bool attention_sink_is_scalar = false>
 static __attribute__((noinline, noclone)) void normalize_row_streaming(
     uint32_t cur_sum_cb,
     uint32_t cur_out_cb,
     uint32_t sbh,
     [[maybe_unused]] uint32_t cur_max_cb_rt = 0,
     [[maybe_unused]] uint32_t sink_row_offset = 0) {
-    // Attention sink: cb_attention_sink holds raw per-head sink logits (column 0, zeros elsewhere).
-    // exp((sink - max)*scale) is computed inline per-row via sub_bcast_cols+exp, then folded into
-    // the col-reduced denominator (DST[0]). sbh tiles consumed per call, popped once at end;
-    // across all normalize calls for the chunk this consumes exactly Sq_chunk_t tiles.
+    // Attention sink: exp((sink - max)*scale) is computed inline per row, then folded into the
+    // col-reduced denominator (DST[0]). The sliding ring specialization keeps the raw per-head
+    // scalar tile and broadcasts it here; legacy callers provide one expanded first-column tile
+    // per Q tile.
     if constexpr (use_attention_sink) {
-        CircularBuffer(cb_attention_sink).wait_front(sbh);
+        CircularBuffer(cb_attention_sink).wait_front(attention_sink_is_scalar ? 1 : sbh);
         CircularBuffer(cur_max_cb_rt).wait_front(sink_row_offset + sbh);
     }
     configure_single_tile_pack(scratch_cb);
@@ -730,13 +736,21 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             matmul_block(cur_sum_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
             if constexpr (use_attention_sink) {
                 // DST[1] = exp((sink[s] - max[row_offset+s]) * scale); DST[0] += DST[1].
-                sub_bcast_cols_init_short(cb_attention_sink, cur_max_cb_rt);
-                sub_tiles_bcast_cols(cb_attention_sink, cur_max_cb_rt, s, sink_row_offset + s, 1);
+                if constexpr (attention_sink_is_scalar) {
+                    // max - sink with a negated scale is equivalent and avoids expanding the sink
+                    // scalar to a first-column vector for every Q tile.
+                    sub_tiles_bcast_scalar_init_short(cur_max_cb_rt, cb_attention_sink);
+                    sub_tiles_bcast_scalar(cur_max_cb_rt, cb_attention_sink, sink_row_offset + s, 0, 1);
+                } else {
+                    sub_bcast_cols_init_short(cb_attention_sink, cur_max_cb_rt);
+                    sub_tiles_bcast_cols(cb_attention_sink, cur_max_cb_rt, s, sink_row_offset + s, 1);
+                }
                 // The custom first-column exp needs generic unary SFPU addrmod state, but not the
                 // Blackhole approximate exp_init macro/replay setup used by exp_tile<true>.
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>()));
                 constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
-                MATH((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(1)));
+                constexpr uint16_t sink_scale_bf16 = attention_sink_is_scalar ? scale_bf16 ^ 0x8000 : scale_bf16;
+                MATH((exp_tile_first_column<EXP_APPROX_MODE, sink_scale_bf16>(1)));
                 add_binary_tile_init();
                 add_binary_tile(0, 1, 0);
             }
@@ -789,7 +803,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             CircularBuffer(cur_out_cb).pop_front(head_dim_t_);
         }
     }
-    if constexpr (use_attention_sink) {
+    if constexpr (use_attention_sink && !attention_sink_is_scalar) {
         CircularBuffer(cb_attention_sink).pop_front(sbh);
     }
     // Restore pack format to scratch_cb (im_df = Float16_b) so that subsequent ops
@@ -1669,7 +1683,8 @@ static void sdpa_inner_loop_step(
                 cb_normalized_out,
                 scale_fp32,
                 use_attention_sink,
-                cb_attention_sink>(cur.sum, out_cb, sbh, cur.max, sink_row_offset);
+                cb_attention_sink,
+                (ring_mode && sliding_window_size > 0)>(cur.sum, out_cb, sbh, cur.max, sink_row_offset);
             if constexpr (use_attention_sink) {
                 sink_row_offset += sbh;
             }
@@ -1861,6 +1876,12 @@ static void sdpa_inner_loop_step(
         }
 
         // All rows pushed individually — no bulk push needed.
+
+        if constexpr (use_attention_sink && ring_mode && sliding_window_size > 0) {
+            if (is_last_iter) {
+                CircularBuffer(cb_attention_sink).pop_front(1);
+            }
+        }
 
         // For kt_inplace_v this is the deferred K^T pop: cb_v_in aliases cb_kt_in (v_shares_k_buffer),
         // and v_cb_physical_width_t == DHt, so this pops the same Sk_chunk_t*DHt entry that Phase 1
@@ -2257,6 +2278,11 @@ template <
     uint32_t v_cb_physical_width_t = vDHt,
     bool v_shares_k_buffer = false,
     bool kt_inplace_v = false,
+    uint32_t sliding_window_size = 0,
+    uint32_t num_q_heads = 1,
+    uint32_t balanced_ring_size = 1,
+    bool use_attention_sink = false,
+    uint32_t cb_attention_sink = INVALID_CB,
     typename MaskCtx = LightweightMaskContext>
 void sdpa_ring_v2(
     const uint32_t global_q_start,
@@ -2285,7 +2311,7 @@ void sdpa_ring_v2(
 
     constexpr uint32_t out_chunk_tiles = Sq_chunk_t * vDHt;
     // is_causal: diagonal stamp only on iter 0 (K is local-frame). Chunked: every iter (absolute coords).
-    const bool is_causal_iter = (is_causal_sdpa && (ring_iter == 0)) || chunked_enabled;
+    const bool is_causal_iter = (is_causal_sdpa && (ring_iter == 0)) || chunked_enabled || sliding_window_size > 0;
 
     // reduce_trigger enables early reduce start via semaphore signaling from packer to unpacker.
     // All conditions are compile-time except the active_Sk == Sk_chunk_t guard (padded chunks).
@@ -2335,27 +2361,38 @@ void sdpa_ring_v2(
         return false;
     };
 
+    auto normalize_only = [&]() {
+        AccumulatorHalf q_prev_norm = acc_state.prev;
+        if (q_per_core > 1 && ring_iter > 0) {
+            q_prev_norm = {cb_sum_in, cb_max_in, cb_prev_out};
+        }
+        constexpr uint32_t norm_dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
+        normalize_row_streaming<
+            false,
+            vDHt,
+            norm_dst_size,
+            cb_col_identity,
+            cb_recip_scratch,
+            cb_normalized_out,
+            scale_fp32,
+            use_attention_sink,
+            cb_attention_sink,
+            (sliding_window_size > 0)>(q_prev_norm.sum, q_prev_norm.out, Sq_chunk_t, q_prev_norm.max);
+        if constexpr (use_attention_sink && sliding_window_size > 0) {
+            CircularBuffer(cb_attention_sink).pop_front(1);
+        }
+        sdpa_cb_pop_front_out_of_line(q_prev_norm.max, Sq_chunk_t);
+        if (q_per_core > 1) {
+            CircularBuffer(cb_signal).reserve_back(1);
+            sdpa_cb_push_back_out_of_line(cb_signal, 1);
+        }
+    };
+
     // Last ring iter: normalize accumulated state and signal writer, then skip K-loop.
     auto try_normalize_only = [&](uint32_t q_chunk) -> bool {
         if constexpr (is_balanced_sdpa) {
             if (skip_first_half_q && q_chunk < num_q_chunks / 2 && is_last_ring_iter) {
-                AccumulatorHalf q_prev_norm = acc_state.prev;
-                if (q_per_core > 1 && ring_iter > 0) {
-                    q_prev_norm = {cb_sum_in, cb_max_in, cb_prev_out};
-                }
-                constexpr uint32_t norm_dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
-                normalize_row_streaming<
-                    false,
-                    vDHt,
-                    norm_dst_size,
-                    cb_col_identity,
-                    cb_recip_scratch,
-                    cb_normalized_out>(q_prev_norm.sum, q_prev_norm.out, Sq_chunk_t);
-                sdpa_cb_pop_front_out_of_line(q_prev_norm.max, Sq_chunk_t);
-                if (q_per_core > 1) {
-                    CircularBuffer(cb_signal).reserve_back(1);
-                    sdpa_cb_push_back_out_of_line(cb_signal, 1);
-                }
+                normalize_only();
                 return true;
             }
         }
@@ -2365,7 +2402,7 @@ void sdpa_ring_v2(
     // ---- K-loop helpers ---------------------------------------------------
 
     // Skip KV chunks beyond the logical sequence length (padding tiles).
-    auto try_skip_oob_kv = [&](uint32_t k_chunk, bool kv_chunk_is_joint) -> bool {
+    auto try_skip_oob_kv = [&](uint32_t source_ring_id, uint32_t k_chunk, bool kv_chunk_is_joint) -> bool {
         if (kv_chunk_is_joint) {
             return false;
         }
@@ -2374,22 +2411,24 @@ void sdpa_ring_v2(
             chunked_enabled,
             local_padded_Nt,
             chunk_size_t,
-            q_local_padded_Nt>(ring_id, k_chunk * Sk_chunk_t, logical_nt);
+            q_local_padded_Nt>(source_ring_id, k_chunk * Sk_chunk_t, logical_nt);
     };
 
     // Causal skip: K chunks fully above the diagonal — drain K/V from CBs and skip.
     auto try_skip_causal_above_diag = [&](uint32_t k_chunk, uint32_t causal_k_limit) -> bool {
         if constexpr (is_causal_sdpa) {
-            if (is_causal_iter && k_chunk >= causal_k_limit) {
-                CircularBuffer(cb_kt_in).wait_front(DHt * Sk_chunk_t);
-                sdpa_cb_pop_front_out_of_line(cb_kt_in, DHt * Sk_chunk_t);
-                // In-place latent-V never pushes a V entry, so only K^T needs draining.
-                if constexpr (!kt_inplace_v) {
-                    CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
-                    sdpa_cb_pop_front_out_of_line(cb_v_in, Sk_chunk_t * v_cb_physical_width_t);
+            if constexpr (sliding_window_size == 0) {
+                if (is_causal_iter && k_chunk >= causal_k_limit) {
+                    CircularBuffer(cb_kt_in).wait_front(DHt * Sk_chunk_t);
+                    sdpa_cb_pop_front_out_of_line(cb_kt_in, DHt * Sk_chunk_t);
+                    // In-place latent-V never pushes a V entry, so only K^T needs draining.
+                    if constexpr (!kt_inplace_v) {
+                        CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+                        sdpa_cb_pop_front_out_of_line(cb_v_in, Sk_chunk_t * v_cb_physical_width_t);
+                    }
+                    KV_chunks_processed_in_iter++;
+                    return true;
                 }
-                KV_chunks_processed_in_iter++;
-                return true;
             }
         }
         return false;
@@ -2401,13 +2440,22 @@ void sdpa_ring_v2(
         // Compute Q chunk index (with optional zigzag remapping for causal balancing).
         // num_q_chunks is total per-head chunks (local + joint), matching the divisor the
         // writer/reader use to flatten (batch, head, q_chunk) — see ring_joint_sdpa.cpp.
-        uint32_t q_chunk = remap_q_index(q, num_q_chunks, use_zigzag_balancing) % num_q_chunks;
+        constexpr bool sliding_gqa_same_core = SLIDING_GQA_SAME_CORE != 0;
+        const auto decoded_q =
+            decompose_scheduled_q_index<sliding_gqa_same_core>(q, num_q_chunks, num_q_heads, use_zigzag_balancing);
+        uint32_t q_chunk = decoded_q.q_chunk;
 
         // Causal K-chunk limit and Q start tile for this Q chunk
         uint32_t causal_k_limit = num_kv_chunks;
         uint32_t q_start_tile = 0;
-        if constexpr (is_causal_sdpa) {
-            if (is_causal_iter) {
+        if constexpr (chunked_enabled && sliding_window_size > 0) {
+            q_start_tile = logical_nt - balanced_ring_size * q_local_padded_Nt +
+                           chunked.ring_index * q_local_padded_Nt + q_chunk * Sq_chunk_t;
+        } else if constexpr (is_causal_sdpa) {
+            if constexpr (sliding_window_size > 0) {
+                q_start_tile = balanced_ring_global_tile(
+                    q_chunk * Sq_chunk_t, chunked.ring_index, local_padded_Nt, balanced_ring_size);
+            } else if (is_causal_iter) {
                 q_start_tile = q_chunk * Sq_chunk_t;
                 causal_k_limit = (q_start_tile + Sq_chunk_t + Sk_chunk_t - 1) / Sk_chunk_t;
             }
@@ -2423,20 +2471,65 @@ void sdpa_ring_v2(
             continue;
         }
 
+        const auto sliding_q_plan = ttnn::operations::transformer::sdpa::ring_joint::build_ring_sliding_q_work_plan(
+            chunked_enabled,
+            q_chunk * Sq_chunk_t,
+            Sq_chunk_t,
+            chunked.ring_index,
+            q_local_padded_Nt,
+            balanced_ring_size,
+            sliding_window_size,
+            TILE_HEIGHT,
+            local_padded_Nt,
+            Sk_chunk_t,
+            logical_nt);
+        const bool use_direct_sliding_work = sliding_window_size > 0 && sliding_q_plan.source_ranges_valid;
+
         // Per-Q pre-scan: count K chunks that will actually be processed.
         // Placed after balanced-skip guards so skipped Q chunks don't pay for the scan.
-        uint32_t per_q_valid_kv = 0;
-        for (uint32_t k = 0; k < num_kv_chunks; ++k) {
-            const bool is_joint = k >= num_local_k_chunks;
-            if (try_skip_oob_kv(k, is_joint)) {
+        uint32_t per_q_valid_kv = use_direct_sliding_work ? sliding_q_plan.total_k_chunk_count : 0;
+        for (uint32_t k = 0; !use_direct_sliding_work && k < num_kv_chunks; ++k) {
+            const uint32_t source_ring_id = sliding_window_size > 0
+                                                ? sliding_kv_source_ring_id<
+                                                      sliding_window_size,
+                                                      TILE_HEIGHT,
+                                                      local_padded_Nt,
+                                                      Sk_chunk_t,
+                                                      balanced_ring_size>(chunked.ring_index, k / num_local_k_chunks)
+                                                : ring_id;
+            const uint32_t source_k_chunk = sliding_window_size > 0 ? k % num_local_k_chunks : k;
+            const bool is_joint = sliding_window_size == 0 && k >= num_local_k_chunks;
+            if (try_skip_oob_kv(source_ring_id, source_k_chunk, is_joint)) {
                 continue;
             }
             if constexpr (is_causal_sdpa) {
-                if (is_causal_iter && k >= causal_k_limit) {
-                    continue;
+                if constexpr (sliding_window_size > 0 && !chunked_enabled) {
+                    if (!balanced_ring_k_chunk_intersects_causal_window<sliding_window_size, TILE_HEIGHT>(
+                            q_chunk * Sq_chunk_t,
+                            Sq_chunk_t,
+                            chunked.ring_index,
+                            source_k_chunk * Sk_chunk_t,
+                            Sk_chunk_t,
+                            source_ring_id,
+                            local_padded_Nt,
+                            balanced_ring_size)) {
+                        continue;
+                    }
+                } else {
+                    if (is_causal_iter && k >= causal_k_limit) {
+                        continue;
+                    }
                 }
             }
             per_q_valid_kv++;
+        }
+        if (per_q_valid_kv == 0) {
+            // Sparse sliding reader delivered no Q/K/V for this ring iter. The final iteration
+            // still normalizes the state accumulated from the Q's earlier in-window ring iters.
+            if (is_last_ring_iter) {
+                normalize_only();
+            }
+            continue;
         }
 
         // Use persistent accumulator state from caller (single Q-chunk)
@@ -2456,13 +2549,42 @@ void sdpa_ring_v2(
 
         uint32_t KV_chunks_processed = 0;
 
-        for (uint32_t k_chunk = 0; k_chunk < num_kv_chunks; ++k_chunk) {
-            const bool kv_chunk_is_joint = k_chunk >= num_local_k_chunks;
-            if (try_skip_oob_kv(k_chunk, kv_chunk_is_joint)) {
+        const uint32_t q_k_loop_count = use_direct_sliding_work ? per_q_valid_kv : num_kv_chunks;
+        for (uint32_t k_chunk = 0; k_chunk < q_k_loop_count; ++k_chunk) {
+            const auto sliding_k_chunk = sliding_q_plan.k_chunk_at(k_chunk);
+            const uint32_t source_ring_id =
+                use_direct_sliding_work   ? sliding_k_chunk.source_ring_id
+                : sliding_window_size > 0 ? sliding_kv_source_ring_id<
+                                                sliding_window_size,
+                                                TILE_HEIGHT,
+                                                local_padded_Nt,
+                                                Sk_chunk_t,
+                                                balanced_ring_size>(chunked.ring_index, k_chunk / num_local_k_chunks)
+                                          : ring_id;
+            const uint32_t source_k_chunk = use_direct_sliding_work
+                                                ? sliding_k_chunk.source_k_chunk
+                                                : (sliding_window_size > 0 ? k_chunk % num_local_k_chunks : k_chunk);
+            const bool kv_chunk_is_joint = sliding_window_size == 0 && k_chunk >= num_local_k_chunks;
+            if (try_skip_oob_kv(source_ring_id, source_k_chunk, kv_chunk_is_joint)) {
                 continue;
             }
-            if (try_skip_causal_above_diag(k_chunk, causal_k_limit)) {
+            if (try_skip_causal_above_diag(source_k_chunk, causal_k_limit)) {
                 continue;
+            }
+            if constexpr (sliding_window_size > 0) {
+                if (!use_direct_sliding_work &&
+                    !balanced_ring_k_chunk_intersects_causal_window<sliding_window_size, TILE_HEIGHT>(
+                        q_chunk * Sq_chunk_t,
+                        Sq_chunk_t,
+                        chunked.ring_index,
+                        source_k_chunk * Sk_chunk_t,
+                        Sk_chunk_t,
+                        source_ring_id,
+                        local_padded_Nt,
+                        balanced_ring_size)) {
+                    // The sparse sliding reader did not deliver this chunk.
+                    continue;
+                }
             }
 
             KV_chunks_processed++;
@@ -2485,10 +2607,10 @@ void sdpa_ring_v2(
             bool is_local_n_mask_chunk = false;
             bool is_joint_n_mask_chunk = false;
             if constexpr (global_n_mask_enabled) {
-                is_global_n_mask_chunk = ring_iter_needs_global_n_mask && k_chunk == global_n_mask_chunk_id;
+                is_global_n_mask_chunk = ring_iter_needs_global_n_mask && source_k_chunk == global_n_mask_chunk_id;
             }
             if constexpr (local_n_mask_enabled) {
-                is_local_n_mask_chunk = local_n_needs_masking && k_chunk == local_n_mask_chunk_id;
+                is_local_n_mask_chunk = local_n_needs_masking && source_k_chunk == local_n_mask_chunk_id;
             }
             if constexpr (joint_n_mask_enabled) {
                 is_joint_n_mask_chunk = ring_iter_needs_joint_n_mask && kv_chunk_is_joint &&
@@ -2500,7 +2622,7 @@ void sdpa_ring_v2(
             bool is_straddle_mask_chunk = false;
             if constexpr (straddle_mask_enabled) {
                 is_straddle_mask_chunk =
-                    lw_mask.straddle_num_padded_tiles > 0 && k_chunk == lw_mask.straddle_mask_chunk_id;
+                    lw_mask.straddle_num_padded_tiles > 0 && source_k_chunk == lw_mask.straddle_mask_chunk_id;
             }
 
             bool apply_mask = kv_pad_rotation_enabled;
@@ -2568,7 +2690,22 @@ void sdpa_ring_v2(
             // diag tile are -inf for every row in the Q-chunk, so skip matmul/sub_exp/V there.
             // Composes with any prior padding narrowing via min().
             if constexpr (is_causal_sdpa && !kv_pad_rotation_enabled) {
-                if (is_causal_iter && k_chunk == causal_k_limit - 1) {
+                if constexpr (sliding_window_size > 0) {
+                    const uint32_t k_global_start = [&]() {
+                        if constexpr (chunked_enabled) {
+                            return kv_global_tile_for_local<true, local_padded_Nt, chunk_size_t, q_local_padded_Nt>(
+                                source_ring_id, source_k_chunk * Sk_chunk_t);
+                        } else {
+                            return balanced_ring_global_tile(
+                                source_k_chunk * Sk_chunk_t, source_ring_id, local_padded_Nt, balanced_ring_size);
+                        }
+                    }();
+                    const uint32_t q_global_end = q_start_tile + Sq_chunk_t;
+                    if (k_global_start < q_global_end && q_global_end - k_global_start < active_Sk_param) {
+                        active_Sk_param = q_global_end - k_global_start;
+                        chunk_sbw = largest_factor_le(active_Sk_param, qkt_subblock_w);
+                    }
+                } else if (is_causal_iter && k_chunk == causal_k_limit - 1) {
                     const uint32_t causal_active = q_start_tile + Sq_chunk_t - k_chunk * Sk_chunk_t;
                     if (causal_active < active_Sk_param) {
                         active_Sk_param = causal_active;
@@ -2588,10 +2725,27 @@ void sdpa_ring_v2(
             }
 
             // K start tile fed to diag stamp must share Q's coord frame (local for is_causal, global for chunked).
-            const uint32_t step_k_start_tile =
-                chunked_enabled ? kv_global_tile_for_local<true, local_padded_Nt, chunk_size_t, q_local_padded_Nt>(
-                                      ring_id, k_chunk * Sk_chunk_t)
-                                : (k_chunk * Sk_chunk_t);
+            const uint32_t step_k_start_tile = [&]() {
+                if constexpr (sliding_window_size > 0 && chunked_enabled) {
+                    return kv_global_tile_for_local<true, local_padded_Nt, chunk_size_t, q_local_padded_Nt>(
+                        source_ring_id, source_k_chunk * Sk_chunk_t);
+                } else if constexpr (sliding_window_size > 0) {
+                    return balanced_ring_global_tile(
+                        source_k_chunk * Sk_chunk_t, source_ring_id, local_padded_Nt, balanced_ring_size);
+                } else if constexpr (chunked_enabled) {
+                    return kv_global_tile_for_local<true, local_padded_Nt, chunk_size_t, q_local_padded_Nt>(
+                        ring_id, k_chunk * Sk_chunk_t);
+                } else {
+                    return k_chunk * Sk_chunk_t;
+                }
+            }();
+            const bool step_apply_causal = [&]() {
+                if constexpr (sliding_window_size > 0) {
+                    return q_start_tile < step_k_start_tile + Sk_chunk_t &&
+                           q_start_tile + Sq_chunk_t > step_k_start_tile;
+                }
+                return is_causal_iter;
+            }();
 
             // Chunked-prefill straddle. Background: each device's K cache holds the per-chunk
             // K region for every chunk back-to-back, q_local_padded_Nt tiles per region. When
@@ -2620,8 +2774,8 @@ void sdpa_ring_v2(
                 }
             }
             KVPadRotationContext step_kv_pad_rotation = chunked.kv_pad_rotation;
-            step_kv_pad_rotation.k_local_start_tile = k_chunk * Sk_chunk_t;
-            step_kv_pad_rotation.ring_id = ring_id;
+            step_kv_pad_rotation.k_local_start_tile = source_k_chunk * Sk_chunk_t;
+            step_kv_pad_rotation.ring_id = source_ring_id;
             step_kv_pad_rotation.logical_tile_count = logical_nt;
 
             sdpa_inner_loop_step<
@@ -2655,7 +2809,11 @@ void sdpa_ring_v2(
                 chunk_size_t,
                 local_padded_Nt,
                 v_cb_physical_width_t,
-                kt_inplace_v>(
+                kt_inplace_v,
+                sliding_window_size,
+                use_attention_sink,
+                cb_attention_sink,
+                false>(  // use_provided_mask
                 q_prev,
                 q_cur,
                 is_last_k_of_last_ring_iter,
@@ -2667,15 +2825,15 @@ void sdpa_ring_v2(
                 chunk_sbw,
                 step_save_out_cb,
                 step_save_max_cb,
-                is_causal_iter,
+                step_apply_causal,
                 kv_pad_rotation_enabled ? q_chunk * Sq_chunk_t : q_start_tile,
                 step_k_start_tile,
                 lw_mask.neginf_tile_idx,
-                lw_mask.causal_diag_tile_idx,
-                0,      // sliding_leading_prev_idx (not used in ring)
-                0,      // sliding_leading_idx (not used in ring)
-                0,      // sliding_trailing_next_idx (not used in ring)
-                false,  // apply_sliding_window
+                sliding_window_size > 0 ? 1 : lw_mask.causal_diag_tile_idx,
+                sliding_window_size > 0 ? 2 : 0,
+                sliding_window_size > 0 ? 3 : 0,
+                sliding_window_size > 0 ? 4 : 0,
+                sliding_window_size > 0,
                 step_straddle_col,
                 step_straddle_jump,
                 step_kv_pad_rotation);
@@ -2724,16 +2882,20 @@ void sdpa_ring_v2(
         // On last ring_iter: normalized output already in cb_out from normalize_row_streaming
     }
 
-    // Dummy KV pop for CB write-pointer phase alignment across chained reader cores.
-    for (uint32_t dummy_chunk = 0; dummy_chunk < dummy_kv_chunks_for_phase_alignment<v_shares_k_buffer, kt_inplace_v>(
-                                                     KV_chunks_processed_in_iter);
-         ++dummy_chunk) {
-        CircularBuffer(cb_kt_in).wait_front(DHt * Sk_chunk_t);
-        sdpa_cb_pop_front_out_of_line(cb_kt_in, DHt * Sk_chunk_t);
-        // In-place latent-V never pushes a V entry, so there is nothing extra to drain.
-        if constexpr (!kt_inplace_v) {
-            CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
-            sdpa_cb_pop_front_out_of_line(cb_v_in, Sk_chunk_t * v_cb_physical_width_t);
+    // Dummy KV traffic exists only to align chained readers. Sliding mode uses independent
+    // per-core reads so each core can prune a different K range and needs no phase padding.
+    if constexpr (sliding_window_size == 0) {
+        for (uint32_t dummy_chunk = 0;
+             dummy_chunk <
+             dummy_kv_chunks_for_phase_alignment<v_shares_k_buffer, kt_inplace_v>(KV_chunks_processed_in_iter);
+             ++dummy_chunk) {
+            CircularBuffer(cb_kt_in).wait_front(DHt * Sk_chunk_t);
+            sdpa_cb_pop_front_out_of_line(cb_kt_in, DHt * Sk_chunk_t);
+            // In-place latent-V never pushes a V entry, so there is nothing extra to drain.
+            if constexpr (!kt_inplace_v) {
+                CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+                sdpa_cb_pop_front_out_of_line(cb_v_in, Sk_chunk_t * v_cb_physical_width_t);
+            }
         }
     }
 }

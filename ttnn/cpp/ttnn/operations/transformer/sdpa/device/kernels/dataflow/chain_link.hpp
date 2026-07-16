@@ -205,10 +205,35 @@ public:
      * Protocol: signal sender that we're ready, then wait for data.
      */
     void receive(Noc noc) const {
-        Semaphore<> receiver_sem(receiver_sem_id_);
-        receiver_sem.set(INVALID);
+        prepare_receive();
         Semaphore<>(sender_sem_id_).up(noc, signal_target_x_, signal_target_y_, 1);
-        receiver_sem.wait(VALID);
+        wait_for_prepared_receive();
+    }
+
+    // Split receive is used by the sliding GQA K/V pair. Receivers reserve both
+    // buffers and invalidate both completion semaphores before the K-ready signal;
+    // V can then follow K without a second receiver-to-injector handshake.
+    void prepare_receive() const { Semaphore<>(receiver_sem_id_).set(INVALID); }
+
+    void wait_for_prepared_receive() const { Semaphore<>(receiver_sem_id_).wait(VALID); }
+
+    // Multicast a payload after readiness was established by a paired transfer.
+    // The receiver completion semaphore must have been prepared before that
+    // earlier ready signal, otherwise the completion relay could be lost.
+    void forward_prepared_multicast(Noc noc, uint32_t cb_addr, uint32_t num_tiles, uint32_t tile_bytes) const {
+        static_assert(mcast_enabled, "Prepared forwarding is only valid for multicast chains");
+        multicast_payload(noc, cb_addr, num_tiles, tile_bytes);
+    }
+
+    // Exposed separately for the sliding grouped-GQA profiler. Release kernels
+    // inline this back into forward(), while profiler kernels can measure only
+    // the receiver-readiness wait without charging payload transfer time to
+    // synchronization.
+    void wait_for_multicast_receivers() const {
+        static_assert(mcast_enabled, "Multicast receiver waits are only valid for multicast chains");
+        Semaphore<> sender_sem(sender_sem_id_);
+        sender_sem.wait(sender_wait_count_);
+        sender_sem.set(0);
     }
 
     /**
@@ -225,33 +250,8 @@ public:
     void forward(Noc noc, uint32_t cb_addr, uint32_t num_tiles, uint32_t tile_bytes) const {
         Semaphore<> sender_sem(sender_sem_id_);
         if constexpr (mcast_enabled) {
-            sender_sem.wait(sender_wait_count_);
-            sender_sem.set(0);
-            noc.async_write_multicast(
-                CoreLocalMem<uint32_t>(cb_addr),
-                MulticastEndpoint{},
-                num_tiles * tile_bytes,
-                mcast_num_dests_,
-                {},
-                {.noc_x_start = mcast_start_x_,
-                 .noc_y_start = mcast_start_y_,
-                 .noc_x_end = mcast_end_x_,
-                 .noc_y_end = mcast_end_y_,
-                 .addr = cb_addr},
-                /*linked=*/true);
-            // Must be back-to-back after the linked data write — any flush/barrier between them
-            // deadlocks the linked transaction.
-            Semaphore<>(valid_sem_id_)
-                .relay_multicast(
-                    noc,
-                    Semaphore<>(receiver_sem_id_),
-                    mcast_start_x_,
-                    mcast_start_y_,
-                    mcast_end_x_,
-                    mcast_end_y_,
-                    mcast_num_dests_,
-                    /*linked=*/false);
-            noc.async_writes_flushed();
+            wait_for_multicast_receivers();
+            multicast_payload(noc, cb_addr, num_tiles, tile_bytes);
         } else {
             sender_sem.wait(1);
             sender_sem.set(0);
@@ -262,12 +262,39 @@ public:
                 {.offset_bytes = 0},
                 {.noc_x = next_core_x_, .noc_y = next_core_y_, .addr = cb_addr});
             noc.async_writes_flushed();
-            Semaphore<>(valid_sem_id_)
-                .relay_unicast(noc, Semaphore<>(receiver_sem_id_), next_core_x_, next_core_y_);
+            Semaphore<>(valid_sem_id_).relay_unicast(noc, Semaphore<>(receiver_sem_id_), next_core_x_, next_core_y_);
         }
     }
 
 private:
+    void multicast_payload(Noc noc, uint32_t cb_addr, uint32_t num_tiles, uint32_t tile_bytes) const {
+        noc.async_write_multicast(
+            CoreLocalMem<uint32_t>(cb_addr),
+            MulticastEndpoint{},
+            num_tiles * tile_bytes,
+            mcast_num_dests_,
+            {},
+            {.noc_x_start = mcast_start_x_,
+             .noc_y_start = mcast_start_y_,
+             .noc_x_end = mcast_end_x_,
+             .noc_y_end = mcast_end_y_,
+             .addr = cb_addr},
+            /*linked=*/true);
+        // Must be back-to-back after the linked data write — any flush/barrier between them
+        // deadlocks the linked transaction.
+        Semaphore<>(valid_sem_id_)
+            .relay_multicast(
+                noc,
+                Semaphore<>(receiver_sem_id_),
+                mcast_start_x_,
+                mcast_start_y_,
+                mcast_end_x_,
+                mcast_end_y_,
+                mcast_num_dests_,
+                /*linked=*/false);
+        noc.async_writes_flushed();
+    }
+
     // Semaphore IDs (resolved to L1 addresses on use via Semaphore<>).
     uint32_t sender_sem_id_;
     uint32_t receiver_sem_id_;

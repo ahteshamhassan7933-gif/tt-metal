@@ -8,6 +8,7 @@ Ring Joint Attention SDPA Tests for Video Generation and MLA Models on Blackhole
 Tests Ring Joint Attention accuracy and determinism using:
 - WAN 2.2 model shapes: standard attention with non-causal, non-balanced mode
 - DeepSeek MLA (Multi-Latent Attention): causal attention with balanced zigzag work distribution
+- GPT-OSS attention sinks: 64Q/8KV/64D causal GQA on a dedicated TP8/SP4 mesh
 
 Runs on BH multi-chip setups (single ring 1xN or Galaxy 4x8 mesh).
 Perf table generation is included but skipped on CI.
@@ -20,10 +21,13 @@ Model Configurations:
 BH adaptation: uses init_device_compute_kernel_config instead of WormholeComputeKernelConfig.
 """
 
+import csv
 import math
 import os
 from dataclasses import dataclass, replace
 from itertools import product
+from pathlib import Path
+from statistics import median
 from typing import Dict, List, Sequence, Tuple
 from unittest import mock
 
@@ -55,6 +59,40 @@ MESH_CONFIG = MeshConfig.detect()
 # See test_instructions.md for full parallelization context.
 
 BATCH_SIZE = 1
+
+
+@dataclass(frozen=True)
+class GPTOSSRingSinkConfig:
+    """Operator-only GPT-OSS attention geometry; intentionally separate from MODEL_CONFIGS."""
+
+    global_q_heads: int = 64
+    global_kv_heads: int = 8
+    head_dim: int = 64
+    production_seq_len: int = 131072
+    compact_seq_len: int = 2048
+    tp_size: int = 8
+    sp_size: int = 4
+    sliding_window_size: int = 128
+
+
+GPT_OSS_RING_SINK_CONFIG = GPTOSSRingSinkConfig()
+GPT_OSS_RING_SINK_Q_CHUNKS = (32, 64, 128, 256)
+GPT_OSS_RING_SINK_K_CHUNKS = (64, 128, 256, 512)
+GPT_OSS_CHUNKED_Q_SEQ_LEN = 5120
+GPT_OSS_CHUNKED_KV_SEQ_LEN = 56320
+GPT_OSS_CHUNKED_Q_CHUNKS = (32, 64, 128, 160, 320)
+GPT_OSS_CHUNKED_K_CHUNKS = (64, 128, 320, 640)
+GPT_OSS_CHUNKED_PER_CHIP_BEST_CHUNKS = (128, 128)
+GPT_OSS_CHUNKED_PERF_MIN_UTIL = 1.75
+GPT_OSS_LOCAL_SLIDING_BEST_CHUNKS = (128, 128)
+GPT_OSS_LOCAL_SLIDING_EXPECTED_NS = 420_000
+
+# Filled only from a sink-enabled production-shape TP8/SP4 sweep.  This is deliberately
+# unset in source until that sweep has run on a 32-chip Galaxy; guessing a pair here would
+# turn the accuracy/determinism/perf gates into tests of an unqualified configuration.
+GPT_OSS_TP8_SP4_BEST_CHUNKS = None
+GPT_OSS_TP8_SP4_EXPECTED_SINK_DURATION_NS = None
+GPT_OSS_TP8_SP4_EXPECTED_SINK_P95_NS = None
 
 
 @dataclass
@@ -651,6 +689,89 @@ def profile_ring_joint_runtime_duration_ns(mesh_device, run_fn):
     return int(duration_ns), first_program_records
 
 
+def summarize_duration_samples(samples):
+    """Return the plan-mandated median/min/max/p95 summary for profiler samples."""
+    assert len(samples) >= 10, "Performance calibration requires at least ten samples"
+    ordered = sorted(samples)
+    return {
+        "median": median(samples),
+        "min": ordered[0],
+        "max": ordered[-1],
+        "p95": ordered[math.ceil(0.95 * len(ordered)) - 1],
+    }
+
+
+def capture_ring_joint_phase_profile(mesh_device, run_fn):
+    """Capture one dispatch and return complete phase maxima plus profiler counter maxima."""
+    required_profiler_env = {
+        "TT_METAL_DEVICE_PROFILER": "1",
+        "TT_METAL_PROFILER_MID_RUN_DUMP": "1",
+    }
+    missing = [name for name, value in required_profiler_env.items() if os.environ.get(name) != value]
+    if missing:
+        pytest.skip(f"Requires profiler mid-run collection: {', '.join(missing)}")
+
+    ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
+    from tracy.common import PROFILER_DEVICE_SIDE_LOG, PROFILER_LOGS_DIR
+
+    device_log = Path(PROFILER_LOGS_DIR) / PROFILER_DEVICE_SIDE_LOG
+    baseline_lines = device_log.read_text().splitlines() if device_log.exists() else []
+    run_fn()
+    ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
+
+    all_lines = device_log.read_text().splitlines()
+    assert len(all_lines) > len(baseline_lines), "Profiler did not append ring-joint dispatch records"
+    header = [field.strip() for field in all_lines[1].split(",")]
+    rows = csv.DictReader(all_lines[len(baseline_lines) :], fieldnames=header, skipinitialspace=True)
+    phase_starts = {}
+    phase_durations = {}
+    counter_maxima = {}
+    for row in rows:
+        zone_name = row["zone name"].strip()
+        event_type = row["type"].strip()
+        core_key = (
+            row["PCIe slot"].strip(),
+            row["core_x"].strip(),
+            row["core_y"].strip(),
+            row["RISC processor type"].strip(),
+            row["timer_id"].strip(),
+        )
+        if zone_name.startswith("RJ_") and event_type in ("ZONE_START", "ZONE_END"):
+            phase_key = (*core_key, zone_name)
+            timestamp = int(row["time[cycles since reset]"])
+            if event_type == "ZONE_START":
+                assert phase_key not in phase_starts, f"Nested or duplicate profiler start for {phase_key}"
+                phase_starts[phase_key] = timestamp
+            else:
+                assert phase_key in phase_starts, f"Profiler end without start for {phase_key}"
+                phase_durations.setdefault(zone_name, []).append(timestamp - phase_starts.pop(phase_key))
+        elif zone_name.startswith("RJ_") and event_type in ("TS_DATA", "TS_DATA_16B"):
+            counter_maxima[zone_name] = max(counter_maxima.get(zone_name, 0), int(row["data"]))
+
+    assert not phase_starts, f"Profiler phases missing end markers: {sorted(phase_starts)}"
+    required_phases = {
+        "RJ_GATHER_READER",
+        "RJ_GATHER_WRITER",
+        "RJ_SDPA_READER",
+        "RJ_SDPA_COMPUTE",
+        "RJ_SDPA_WRITER",
+    }
+    assert required_phases <= phase_durations.keys()
+    assert all(duration > 0 for phase in required_phases for duration in phase_durations[phase])
+    chip_freq_mhz = float(all_lines[0].split("CHIP_FREQ[MHz]:", 1)[1].split(",", 1)[0].strip())
+    phase_max_ns = {
+        phase: round(max(phase_durations[phase]) * 1000 / chip_freq_mhz) for phase in sorted(required_phases)
+    }
+    counter_max_ns = {
+        name: round(value * 1000 / chip_freq_mhz)
+        for name, value in counter_maxima.items()
+        if name.endswith("_WAIT_CYCLES")
+    }
+    return phase_max_ns, counter_maxima, counter_max_ns
+
+
 def to_balanced_growing_cache_layout(src_full, sp_size, chunk_size, last_uploaded_chunk):
     """Pack a growing chunked K/V cache into the per-device slab layout expected by ring joint SDPA.
 
@@ -696,6 +817,8 @@ def call_sdpa(
     kv_cache_batch_idx=None,
     kv_actual_isl=None,
     is_cross=False,
+    attention_sink=None,
+    sliding_window_size=None,
 ):
     tt_out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         tt_q,
@@ -725,8 +848,245 @@ def call_sdpa(
         scale=scale,
         kv_cache_batch_idx=kv_cache_batch_idx,
         kv_actual_isl=kv_actual_isl,
+        attention_sink=attention_sink,
+        sliding_window_size=sliding_window_size,
     )
     return tt_out
+
+
+def gpt_oss_tp8_sp4_mesh_config():
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    if os.environ.get("GPT_OSS_RING_SINK_DEBUG_NATIVE_MESH") == "1":
+        return replace(MESH_CONFIG, tp_size=1, sp_size=MESH_CONFIG.num_devices)
+    if MESH_CONFIG.num_devices != cfg.tp_size * cfg.sp_size:
+        pytest.skip(
+            f"GPT-OSS ring-sink tests require {cfg.tp_size * cfg.sp_size} devices for "
+            f"TP={cfg.tp_size}, SP={cfg.sp_size}; detected {MESH_CONFIG.num_devices}"
+        )
+    mesh_config = replace(MESH_CONFIG, tp_size=cfg.tp_size, sp_size=cfg.sp_size)
+    assert mesh_config.num_devices == mesh_config.tp_size * mesh_config.sp_size
+    assert cfg.global_q_heads % mesh_config.tp_size == 0
+    assert cfg.global_kv_heads % mesh_config.tp_size == 0
+    return mesh_config
+
+
+def gpt_oss_tp8_sp4_best_chunks():
+    """Return the measured winner, with an explicit env override for calibration runs."""
+    if GPT_OSS_TP8_SP4_BEST_CHUNKS is not None:
+        return GPT_OSS_TP8_SP4_BEST_CHUNKS
+    override = os.environ.get("GPT_OSS_TP8_SP4_BEST_CHUNKS")
+    if override:
+        try:
+            q_chunk, k_chunk = (int(value) for value in override.split(","))
+        except ValueError:
+            pytest.fail("GPT_OSS_TP8_SP4_BEST_CHUNKS must be formatted as '<q_chunk>,<k_chunk>'")
+        assert q_chunk in GPT_OSS_RING_SINK_Q_CHUNKS
+        assert k_chunk in GPT_OSS_RING_SINK_K_CHUNKS
+        return q_chunk, k_chunk
+    pytest.skip(
+        "Run test_ring_joint_attention_sink_gpt_oss_tp8_sp4_chunk_sweep on a 32-chip Galaxy, "
+        "then commit its measured winner to GPT_OSS_TP8_SP4_BEST_CHUNKS"
+    )
+
+
+@dataclass
+class GPTOSSRingSinkCase:
+    mesh_config: MeshConfig
+    runtime: RingJointSDPARuntime
+    seq_len: int
+    is_balanced: bool
+    tt_q: object
+    tt_k: object
+    tt_v: object
+    tt_sink: object
+    persistent_k: object
+    persistent_v: object
+    q_reference_rows: object = None
+    reference_positions: object = None
+    reference_k: object = None
+    reference_v: object = None
+    operator_sink: object = None
+
+    def run(self, q_chunk_size, k_chunk_size, *, attention_sink=True, sink_tensor=None):
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.runtime.sdpa_compute_grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+        )
+        return call_sdpa(
+            self.tt_q,
+            self.tt_k,
+            self.tt_v,
+            self.seq_len,
+            is_causal=True,
+            is_balanced=self.is_balanced,
+            p_buf_k=self.persistent_k,
+            p_buf_v=self.persistent_v,
+            program_config=program_config,
+            compute_kernel_config=self.runtime.compute_kernel_config,
+            ccl_semaphore_handles=self.runtime.ccl_semaphore_handles,
+            num_links=self.runtime.num_links,
+            sp_axis=self.runtime.sp_axis,
+            mesh_device=self.runtime.mesh_device,
+            topology=self.runtime.topology,
+            worker_sub_device_id=self.runtime.worker_sub_device_id,
+            ccl_column=self.runtime.ccl_column,
+            attention_sink=(sink_tensor if sink_tensor is not None else self.tt_sink) if attention_sink else None,
+            sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+        )
+
+
+def prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, *, is_balanced=True, reference_positions=None):
+    """Upload one GPT-OSS case once so sweeps and repeats reuse tensors and persistent buffers."""
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    assert seq_len % mesh_config.sp_size == 0
+    if is_balanced:
+        assert seq_len % (2 * mesh_config.sp_size) == 0
+
+    torch.manual_seed(1234)
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    mesh_device = runtime.mesh_device
+
+    q = torch.randn(BATCH_SIZE, cfg.global_q_heads, seq_len, cfg.head_dim, dtype=torch.bfloat16)
+    k = torch.randn(BATCH_SIZE, cfg.global_kv_heads, seq_len, cfg.head_dim, dtype=torch.bfloat16)
+    v = torch.randn(BATCH_SIZE, cfg.global_kv_heads, seq_len, cfg.head_dim, dtype=torch.bfloat16)
+
+    reference_positions = tuple(reference_positions or ())
+    q_reference_rows = q[:, :, reference_positions, :].float() if reference_positions else None
+    reference_k = k.float() if reference_positions else None
+    reference_v = v.float() if reference_positions else None
+
+    if is_balanced:
+        chunk_order = create_balanced_chunk_order(mesh_config.sp_size)
+        q = reorder_tensor_chunks(q, chunk_order)
+        k = reorder_tensor_chunks(k, chunk_order)
+        v = reorder_tensor_chunks(v, chunk_order)
+
+    input_dims = [None, None]
+    input_dims[runtime.sp_axis] = 2
+    input_dims[runtime.tp_axis] = 1
+    persistent_dims = [None, None]
+    persistent_dims[runtime.tp_axis] = 1
+    sink_dims = [None, None]
+    sink_dims[runtime.tp_axis] = 1
+
+    def upload(host, shard_dims):
+        return ttnn.from_torch(
+            host,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+        )
+
+    # GPT-OSS stores sinks in score space. The operator scales them with QK, so upload sink/scale.
+    scale = 1.0 / math.sqrt(cfg.head_dim)
+    # Span weak through dominant sinks so a missing/double-counted virtual key cannot hide inside PCC noise.
+    model_sink = torch.linspace(-4.0, 12.0, cfg.global_q_heads).reshape(1, cfg.global_q_heads, 1, 1)
+    operator_sink = model_sink / scale
+    max_k_chunk = max(GPT_OSS_RING_SINK_K_CHUNKS)
+    halo_tokens = math.ceil((cfg.sliding_window_size - 1) / max_k_chunk) * max_k_chunk
+    compact_halo_seq_len = max(2 * halo_tokens, ttnn.TILE_SIZE)
+    local_half_tokens = seq_len // (2 * mesh_config.sp_size)
+    force_dense_sliding = os.environ.get("TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK") == "1"
+    persistent_seq_len = (
+        compact_halo_seq_len if halo_tokens < local_half_tokens and not force_dense_sliding else seq_len
+    )
+
+    try:
+        tt_q = upload(q, input_dims)
+        tt_k = upload(k, input_dims)
+        tt_v = upload(v, input_dims)
+        tt_sink = upload(operator_sink, sink_dims)
+        persistent_k = upload(
+            torch.zeros(BATCH_SIZE, cfg.global_kv_heads, persistent_seq_len, cfg.head_dim, dtype=torch.bfloat16),
+            persistent_dims,
+        )
+        persistent_v = upload(
+            torch.zeros(BATCH_SIZE, cfg.global_kv_heads, persistent_seq_len, cfg.head_dim, dtype=torch.bfloat16),
+            persistent_dims,
+        )
+    except Exception:
+        close_ring_joint_sdpa_runtime(runtime)
+        raise
+
+    return GPTOSSRingSinkCase(
+        mesh_config=mesh_config,
+        runtime=runtime,
+        seq_len=seq_len,
+        is_balanced=is_balanced,
+        tt_q=tt_q,
+        tt_k=tt_k,
+        tt_v=tt_v,
+        tt_sink=tt_sink,
+        persistent_k=persistent_k,
+        persistent_v=persistent_v,
+        q_reference_rows=q_reference_rows,
+        reference_positions=reference_positions,
+        reference_k=reference_k,
+        reference_v=reference_v,
+        operator_sink=operator_sink.float(),
+    )
+
+
+def torch_gpt_oss_attention_sink_sampled_rows(case):
+    """Causal GQA reference that materializes scores only for selected rows, one KV group at a time."""
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    scale = 1.0 / math.sqrt(cfg.head_dim)
+    q_heads_per_kv = cfg.global_q_heads // cfg.global_kv_heads
+    sampled_outputs = []
+    for row_index, q_position in enumerate(case.reference_positions):
+        groups = []
+        for kv_head in range(cfg.global_kv_heads):
+            head_start = kv_head * q_heads_per_kv
+            head_end = head_start + q_heads_per_kv
+            q = case.q_reference_rows[:, head_start:head_end, row_index, :]
+            window_start = max(0, q_position - cfg.sliding_window_size + 1)
+            k = case.reference_k[:, kv_head : kv_head + 1, window_start : q_position + 1, :]
+            v = case.reference_v[:, kv_head : kv_head + 1, window_start : q_position + 1, :]
+            scores = torch.einsum("bhd,bhkd->bhk", q, k) * scale
+            sink_scores = case.operator_sink[:, head_start:head_end, 0, 0] * scale
+            weights = torch.softmax(torch.cat([scores, sink_scores.unsqueeze(-1)], dim=-1), dim=-1)[..., :-1]
+            groups.append(torch.einsum("bhk,bhkd->bhd", weights, v))
+        sampled_outputs.append(torch.cat(groups, dim=1))
+    return torch.stack(sampled_outputs, dim=2)
+
+
+def gpt_oss_storage_position(natural_position, seq_len, sp_size, is_balanced):
+    if not is_balanced:
+        return natural_position
+    chunk_order = create_balanced_chunk_order(sp_size)
+    chunk_size = seq_len // len(chunk_order)
+    natural_chunk, offset = divmod(natural_position, chunk_size)
+    return chunk_order.index(natural_chunk) * chunk_size + offset
+
+
+def collect_gpt_oss_sampled_rows(case, tt_out):
+    """Read one tile per requested row directly from local shards; never compose the 128K output."""
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    local_seq_len = case.seq_len // case.mesh_config.sp_size
+    local_outputs = ttnn.get_device_tensors(tt_out)
+    rows = []
+    for natural_position in case.reference_positions:
+        storage_position = gpt_oss_storage_position(
+            natural_position, case.seq_len, case.mesh_config.sp_size, case.is_balanced
+        )
+        sp_index, local_position = divmod(storage_position, local_seq_len)
+        tile_start = (local_position // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+        tp_rows = []
+        for tp_index in range(case.mesh_config.tp_size):
+            local_tensor = local_outputs[tp_index * case.mesh_config.sp_size + sp_index]
+            tile = ttnn.slice(
+                local_tensor,
+                [0, 0, tile_start, 0],
+                [1, cfg.global_q_heads // case.mesh_config.tp_size, tile_start + ttnn.TILE_SIZE, cfg.head_dim],
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            tile_host = ttnn.to_torch(tile)
+            tp_rows.append(tile_host[:, :, local_position - tile_start, :])
+        rows.append(torch.cat(tp_rows, dim=1))
+    return torch.stack(rows, dim=2).float()
 
 
 def run_ring_joint_sdpa(
@@ -1451,6 +1811,7 @@ def get_chunked_only_chunk_id(n_chunks: int):
 def run_ring_joint_sdpa_chunked(
     mesh_config,
     model: ModelConfig,
+    batch_size: int = BATCH_SIZE,
     chunk_size: int = CHUNKED_PREFILL_CHUNK_SIZE,
     total_seq: int = CHUNKED_PREFILL_TOTAL_SEQ,
     pcc_threshold: float = CHUNKED_PREFILL_PCC_THRESHOLD,
@@ -1466,7 +1827,9 @@ def run_ring_joint_sdpa_chunked(
     use_ring_mla: bool = False,
     do_check: bool = True,
     reuse_kv_buffer: bool = False,
+    sliding_window_size: int = None,
     runtime: RingJointSDPARuntime = None,
+    perf_measurement_callback=None,
 ):
     """
     Validate ring joint SDPA chunked-prefill, or verify deterministic replay.
@@ -1510,8 +1873,11 @@ def run_ring_joint_sdpa_chunked(
         assert not do_check, "reuse_kv_buffer is perf-only (pad-rotation permutes output; no PCC check)"
         assert num_iterations == 1, "reuse_kv_buffer is a single-pass perf path"
         assert not indexed_nd_sharded_kv_cache, "reuse_kv_buffer uses its own oversized cache layout"
+    if perf_measurement_callback is not None:
+        assert not do_check, "perf_measurement_callback is only supported when CPU accuracy checking is disabled"
+        assert num_iterations == 1, "perf_measurement_callback is only supported for single-pass perf runs"
     if indexed_nd_sharded_kv_cache:
-        assert BATCH_SIZE == 1, "Indexed K/V cache test path assumes query batch is 1"
+        assert batch_size == 1, "Indexed K/V cache test path assumes query batch is 1"
         assert (
             0 <= kv_cache_batch_idx < cache_batch
         ), f"kv_cache_batch_idx {kv_cache_batch_idx} must be in [0, {cache_batch})"
@@ -1545,7 +1911,7 @@ def run_ring_joint_sdpa_chunked(
     # Chunked cache growth is linear in sequence order; balanced zigzag applies only to full prefill.
     is_balanced = False
 
-    b = BATCH_SIZE
+    b = batch_size
 
     owns_runtime = runtime is None
     if runtime is None:
@@ -1583,7 +1949,22 @@ def run_ring_joint_sdpa_chunked(
         # thing the profiler measures — still runs below. Mirrors run_ring_joint_sdpa's do_check.
         ref_full = None
         if num_iterations == 1 and do_check:
-            ref_full = torch_sdpa_reference(Q_full, K_full, V_full, is_causal=True)
+            if sliding_window_size is None:
+                ref_full = torch_sdpa_reference(Q_full, K_full, V_full, is_causal=True)
+            else:
+                ref_full = torch.cat(
+                    [
+                        torch_chunked_causal_sdpa_reference(
+                            Q_full[:, :, s:e, :],
+                            K_full[:, :, :e, :],
+                            V_full[:, :, :e, :],
+                            s,
+                            sliding_window_size=sliding_window_size,
+                        )
+                        for s, e in ((i * chunk_size, (i + 1) * chunk_size) for i in range(n_chunks))
+                    ],
+                    dim=2,
+                )
 
         sdpa_input_shard_dims = [None, None]
         sdpa_input_shard_dims[sp_axis] = 2
@@ -1881,6 +2262,7 @@ def run_ring_joint_sdpa_chunked(
                     ccl_column=ccl_column,
                     kv_cache_batch_idx=kv_cache_batch_idx_arg,
                     kv_actual_isl=s if reuse_kv_buffer else None,
+                    sliding_window_size=sliding_window_size,
                 )
             except Exception as exc:
                 op_name = "ring_mla" if use_ring_mla else "SDPA"
@@ -1899,15 +2281,37 @@ def run_ring_joint_sdpa_chunked(
                 f"{config_id} chunk {i:2d} [{s:6d}, {e:6d}) logical_n={e}: PCC={pcc} RMSE={rmse:.6f} "
                 f"-> {'PASS' if pcc_passed and rmse_passed else 'FAIL'}"
             )
+            if sliding_window_size is not None and not (pcc_passed and rmse_passed):
+                q_rows_per_device = chunk_size // sp_size
+                for device_index in range(sp_size):
+                    row_start = device_index * q_rows_per_device
+                    row_end = row_start + q_rows_per_device
+                    device_pcc, device_rmse = compute_pcc_rmse(
+                        expected_i[:, :, row_start:row_end, :], out_i[:, :, row_start:row_end, :]
+                    )
+                    logger.info(
+                        f"{config_id} device {device_index}: rows=[{row_start}, {row_end}), "
+                        f"PCC={device_pcc}, RMSE={device_rmse:.6f}"
+                    )
             per_chunk_results.append((i, e, pcc_passed, pcc, rmse_passed, rmse))
 
         config_ids = {(q, k): get_test_case_id(model, q, k) for q, k in qk_configs}
         per_chunk_results_by_config = {config_id: [] for config_id in config_ids.values()}
         determinism_mismatch_marker = None
         shared_persistent_buffers = None
+        compact_sliding_seq = None
+        if sliding_window_size is not None:
+            max_halo_tokens = max(math.ceil((sliding_window_size - 1) / k_chunk) * k_chunk for _, k_chunk in qk_configs)
+            compact_sliding_seq = max(2 * max_halo_tokens, ttnn.TILE_SIZE)
         if persistent_buffer_mode == "reuse_max":
             # The gather buffer must hold the full physical input — the oversized cache under reuse_kv_buffer.
-            reuse_seq = reuse_kv_stable_seq if reuse_kv_buffer else total_seq
+            reuse_seq = (
+                compact_sliding_seq
+                if compact_sliding_seq is not None
+                else reuse_kv_stable_seq
+                if reuse_kv_buffer
+                else total_seq
+            )
             shared_persistent_buffers = (
                 create_ring_mla_kv_buffer(reuse_seq, b) if use_ring_mla else create_persistent_buffers(reuse_seq, b)
             )
@@ -1928,9 +2332,9 @@ def run_ring_joint_sdpa_chunked(
             chunk_persistent_buffers = None
             if persistent_buffer_mode != "reuse_max":
                 chunk_persistent_buffers = (
-                    create_ring_mla_kv_buffer(e, kv_buffer_batch)
+                    create_ring_mla_kv_buffer(compact_sliding_seq or e, kv_buffer_batch)
                     if use_ring_mla
-                    else create_persistent_buffers(e, kv_buffer_batch)
+                    else create_persistent_buffers(compact_sliding_seq or e, kv_buffer_batch)
                 )
 
             for q_chunk_size, k_chunk_size in qk_configs:
@@ -1991,19 +2395,27 @@ def run_ring_joint_sdpa_chunked(
                             determinism_mismatch_marker, mismatch_marker
                         )
                 else:
-                    tt_out = run_chunk_call(
-                        config_id,
-                        program_config,
-                        0,
-                        i,
-                        s,
-                        e,
-                        tt_Q,
-                        tt_K,
-                        tt_V,
-                        persistent_output_buffer_k,
-                        persistent_output_buffer_v,
-                        kv_cache_batch_idx_arg,
+
+                    def run_current_chunk():
+                        return run_chunk_call(
+                            config_id,
+                            program_config,
+                            0,
+                            i,
+                            s,
+                            e,
+                            tt_Q,
+                            tt_K,
+                            tt_V,
+                            persistent_output_buffer_k,
+                            persistent_output_buffer_v,
+                            kv_cache_batch_idx_arg,
+                        )
+
+                    tt_out = (
+                        perf_measurement_callback(q_chunk_size, k_chunk_size, run_current_chunk)
+                        if perf_measurement_callback is not None
+                        else run_current_chunk()
                     )
                     # do_check=False (perf/profiling): the device op above already ran for the
                     # profiler; skip the host readback and PCC comparison against ref_full.
@@ -2050,7 +2462,7 @@ def run_ring_joint_sdpa_chunked(
             close_ring_joint_sdpa_runtime(runtime)
 
 
-def torch_chunked_causal_sdpa_reference(q, k, v, q_abs_offset, scale=None):
+def torch_chunked_causal_sdpa_reference(q, k, v, q_abs_offset, scale=None, sliding_window_size=None):
     """Chunked causal SDPA reference where Q rows start at absolute position q_abs_offset."""
     nhq = q.shape[1]
     k = k.expand(-1, nhq, -1, -1) if k.shape[1] == 1 else k
@@ -2064,6 +2476,11 @@ def torch_chunked_causal_sdpa_reference(q, k, v, q_abs_offset, scale=None):
     q_pos = torch.arange(sq) + q_abs_offset
     k_pos = torch.arange(sk)
     scores = scores.masked_fill(k_pos.unsqueeze(0) > q_pos.unsqueeze(1), float("-inf"))
+    if sliding_window_size is not None:
+        scores = scores.masked_fill(
+            k_pos.unsqueeze(0) < q_pos.unsqueeze(1) - sliding_window_size + 1,
+            float("-inf"),
+        )
     return (torch.softmax(scores, dim=-1) @ v.float()).to(q.dtype)
 
 
@@ -2099,9 +2516,11 @@ def build_kv_pad_rotation_inputs(
     chunk_size_local,
 ):
     """Build padded Q/K/V host tensors for one KV-pad-aware Ring SDPA call."""
-    assert old_cache_k.shape[0] == 1
-    assert old_cache_v.shape[0] == 1
-    assert new_tokens_q.shape[0] == 1
+    batch_size = new_tokens_q.shape[0]
+    assert old_cache_k.shape[0] == batch_size
+    assert old_cache_v.shape[0] == batch_size
+    assert new_tokens_k.shape[0] == batch_size
+    assert new_tokens_v.shape[0] == batch_size
 
     nhq = new_tokens_q.shape[1]
     nhk = new_tokens_k.shape[1]
@@ -2115,30 +2534,30 @@ def build_kv_pad_rotation_inputs(
     num_cache_slabs = max(2, math.ceil(logical_n / chunk_size_global))
     cache_seq_per_dev = num_cache_slabs * chunk_size_local
 
-    k_per_dev = torch.zeros(sp_size, nhk, cache_seq_per_dev, d_k, dtype=torch.bfloat16)
-    v_per_dev = torch.zeros(sp_size, nhv, cache_seq_per_dev, d_v, dtype=torch.bfloat16)
+    k_per_dev = torch.zeros(batch_size, sp_size, nhk, cache_seq_per_dev, d_k, dtype=torch.bfloat16)
+    v_per_dev = torch.zeros(batch_size, sp_size, nhv, cache_seq_per_dev, d_v, dtype=torch.bfloat16)
     for global_pos in range(kv_actual_isl):
         group = global_pos // chunk_size_global
         within_group = global_pos % chunk_size_global
         dev = within_group // chunk_size_local
         cell = within_group % chunk_size_local
         cache_row = group * chunk_size_local + cell
-        k_per_dev[dev, :, cache_row, :] = old_cache_k[0, :, global_pos, :]
-        v_per_dev[dev, :, cache_row, :] = old_cache_v[0, :, global_pos, :]
+        k_per_dev[:, dev, :, cache_row, :] = old_cache_k[:, :, global_pos, :]
+        v_per_dev[:, dev, :, cache_row, :] = old_cache_v[:, :, global_pos, :]
 
-    q_per_dev = torch.zeros(sp_size, nhq, chunk_size_local, d_q, dtype=torch.bfloat16)
+    q_per_dev = torch.zeros(batch_size, sp_size, nhq, chunk_size_local, d_q, dtype=torch.bfloat16)
     q_global_pos_per_dev = [[None] * chunk_size_local for _ in range(sp_size)]
     destinations = kv_pad_rotation_destinations(kv_actual_isl, new_actual_isl, sp_size, chunk_size_local)
     assert len(destinations) == new_actual_isl
     for token_idx, dev, cache_row, q_row, global_pos in destinations:
-        k_per_dev[dev, :, cache_row, :] = new_tokens_k[0, :, token_idx, :]
-        v_per_dev[dev, :, cache_row, :] = new_tokens_v[0, :, token_idx, :]
-        q_per_dev[dev, :, q_row, :] = new_tokens_q[0, :, token_idx, :]
+        k_per_dev[:, dev, :, cache_row, :] = new_tokens_k[:, :, token_idx, :]
+        v_per_dev[:, dev, :, cache_row, :] = new_tokens_v[:, :, token_idx, :]
+        q_per_dev[:, dev, :, q_row, :] = new_tokens_q[:, :, token_idx, :]
         q_global_pos_per_dev[dev][q_row] = global_pos
 
-    q_host = q_per_dev.permute(1, 0, 2, 3).reshape(1, nhq, chunk_size_global, d_q)
-    k_host = k_per_dev.permute(1, 0, 2, 3).reshape(1, nhk, sp_size * cache_seq_per_dev, d_k)
-    v_host = v_per_dev.permute(1, 0, 2, 3).reshape(1, nhv, sp_size * cache_seq_per_dev, d_v)
+    q_host = q_per_dev.permute(0, 2, 1, 3, 4).reshape(batch_size, nhq, chunk_size_global, d_q)
+    k_host = k_per_dev.permute(0, 2, 1, 3, 4).reshape(batch_size, nhk, sp_size * cache_seq_per_dev, d_k)
+    v_host = v_per_dev.permute(0, 2, 1, 3, 4).reshape(batch_size, nhv, sp_size * cache_seq_per_dev, d_v)
 
     combined_q_global_pos = []
     for dev in range(sp_size):
@@ -2376,6 +2795,250 @@ def run_ring_joint_sdpa_kv_pad_rotation_case(
 
     finally:
         close_ring_joint_sdpa_runtime(runtime)
+
+
+def run_ring_joint_sdpa_sliding_kv_pad_reuse_case(
+    mesh_config,
+    batch_size,
+    chunk_size_local=128,
+    sliding_window_size=128,
+    num_iterations=2,
+    pcc_threshold=CHUNKED_PREFILL_PCC_THRESHOLD,
+    rmse_threshold=DEFAULT_RMSE_THRESHOLD,
+):
+    """Validate compact sliding attention over one fixed, garbage-padded KV cache."""
+    sp_size = mesh_config.sp_size
+    if sp_size < 2:
+        pytest.skip(f"sliding KV-pad reuse requires at least 2 devices in ring, got SP={sp_size}")
+
+    tile_height = ttnn.TILE_SIZE
+    assert chunk_size_local % tile_height == 0
+    assert sliding_window_size > 0
+
+    local_q_heads = 8
+    local_kv_heads = 1
+    nhq = local_q_heads * mesh_config.tp_size
+    nhk = local_kv_heads * mesh_config.tp_size
+    nhv = nhk
+    gqa_ratio = local_q_heads // local_kv_heads
+    d_q = GPT_OSS_RING_SINK_CONFIG.head_dim
+    d_k = d_q
+    d_v = d_q
+    q_dtype = ttnn.bfloat16
+    kv_dtype = ttnn.bfloat16
+    chunk_size_global = chunk_size_local * sp_size
+    # Compact chunked sliding consumes the current complete ring group plus its predecessor.
+    # Exercise early cache growth and the production chunk index (5K Q after ten 5K groups).
+    # Partial/wrapped Q groups intentionally use the dense fallback and are covered separately by
+    # test_ring_joint_attention_kv_pad_aware_rotation_accuracy.
+    prefix_lengths = (chunk_size_global, 2 * chunk_size_global, 10 * chunk_size_global)
+    logical_lengths = tuple(prefix + chunk_size_global for prefix in prefix_lengths)
+    max_logical_n = max(logical_lengths)
+
+    # Keep one physical input shape across every logical length and leave a complete extra slab
+    # filled with high-magnitude garbage. Correct logical_n/kv_actual_isl runtime patching must keep
+    # every trailing invalid slab out of the result.
+    stable_cache_slabs = math.ceil(max_logical_n / chunk_size_global) + 1
+    stable_cache_seq_per_dev = stable_cache_slabs * chunk_size_local
+    stable_kv_seq_len = sp_size * stable_cache_seq_per_dev
+    k_chunk_size = 128
+    q_chunk_size = 64
+    halo_tokens = math.ceil((sliding_window_size - 1) / k_chunk_size) * k_chunk_size
+    compact_persistent_seq_len = max(2 * halo_tokens, tile_height)
+
+    torch.manual_seed(CHUNKED_PREFILL_SEED + batch_size)
+    q_full = fa_rand(batch_size, nhq, max_logical_n, d_q)
+    k_full = fa_rand(batch_size, nhk, max_logical_n, d_k)
+    v_full = fa_rand(batch_size, nhv, max_logical_n, d_v)
+
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    mesh_device = runtime.mesh_device
+    try:
+        input_shard_dims = [None, None]
+        input_shard_dims[runtime.sp_axis] = 2
+        if mesh_config.tp_size > 1:
+            input_shard_dims[runtime.tp_axis] = 1
+        persistent_shard_dims = [None, None]
+        if mesh_config.tp_size > 1:
+            persistent_shard_dims[runtime.tp_axis] = 1
+
+        def upload(host_tensor, dtype, shard_dims):
+            return ttnn.from_torch(
+                host_tensor,
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+            )
+
+        persistent_output_buffer_k = upload(
+            torch.zeros(batch_size, nhk, compact_persistent_seq_len, d_k),
+            kv_dtype,
+            persistent_shard_dims,
+        )
+        persistent_output_buffer_v = upload(
+            torch.zeros(batch_size, nhv, compact_persistent_seq_len, d_v),
+            kv_dtype,
+            persistent_shard_dims,
+        )
+        mesh_device.enable_program_cache()
+        mesh_device.clear_program_cache()
+
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+        )
+        main_row_dim = input_shard_dims[0] if input_shard_dims[0] is not None else -1
+        main_col_dim = input_shard_dims[1] if input_shard_dims[1] is not None else -1
+
+        logger.info(
+            f"sliding KV-pad reuse: B={batch_size}, TP={mesh_config.tp_size}, SP={sp_size}, "
+            f"local_heads={local_q_heads}Q/{local_kv_heads}KV, chunk_global={chunk_size_global}, "
+            f"window={sliding_window_size}, prefixes={prefix_lengths}, "
+            f"physical_kv={stable_kv_seq_len}, compact_persistent={compact_persistent_seq_len}"
+        )
+
+        reference_outputs = None
+        accuracy_results = []
+        cache_entries_after_first_call = None
+        for iteration in range(num_iterations):
+            iteration_outputs = []
+            for case_index, kv_actual_isl in enumerate(prefix_lengths):
+                logical_n = logical_lengths[case_index]
+                new_tokens_q = q_full[:, :, kv_actual_isl:logical_n, :].contiguous()
+                new_tokens_k = k_full[:, :, kv_actual_isl:logical_n, :].contiguous()
+                new_tokens_v = v_full[:, :, kv_actual_isl:logical_n, :].contiguous()
+                q_host, k_host, v_host, valid_rows, num_cache_slabs = build_kv_pad_rotation_inputs(
+                    k_full[:, :, :kv_actual_isl, :],
+                    v_full[:, :, :kv_actual_isl, :],
+                    new_tokens_q,
+                    new_tokens_k,
+                    new_tokens_v,
+                    kv_actual_isl,
+                    sp_size,
+                    chunk_size_local,
+                )
+                cache_seq_per_dev = k_host.shape[2] // sp_size
+                assert stable_cache_seq_per_dev > cache_seq_per_dev
+
+                valid_per_dev = torch.zeros(sp_size, cache_seq_per_dev, dtype=torch.bool)
+                for global_pos in range(kv_actual_isl):
+                    group = global_pos // chunk_size_global
+                    within_group = global_pos % chunk_size_global
+                    dev = within_group // chunk_size_local
+                    cache_row = group * chunk_size_local + within_group % chunk_size_local
+                    valid_per_dev[dev, cache_row] = True
+                for _, dev, cache_row, _, _ in kv_pad_rotation_destinations(
+                    kv_actual_isl, chunk_size_global, sp_size, chunk_size_local
+                ):
+                    valid_per_dev[dev, cache_row] = True
+
+                def add_garbage_tail(host, num_heads, head_dim):
+                    padded = (
+                        torch.randn(
+                            batch_size,
+                            num_heads,
+                            sp_size,
+                            stable_cache_seq_per_dev,
+                            head_dim,
+                            dtype=host.dtype,
+                        )
+                        * 100
+                    )
+                    active = padded[:, :, :, :cache_seq_per_dev, :]
+                    source = host.reshape(batch_size, num_heads, sp_size, cache_seq_per_dev, head_dim)
+                    active.copy_(
+                        torch.where(
+                            valid_per_dev.reshape(1, 1, sp_size, cache_seq_per_dev, 1),
+                            source,
+                            active,
+                        )
+                    )
+                    return padded.reshape(batch_size, num_heads, stable_kv_seq_len, head_dim)
+
+                tt_q = upload(q_host, q_dtype, input_shard_dims)
+                tt_k = upload(add_garbage_tail(k_host, nhk, d_k), kv_dtype, input_shard_dims)
+                tt_v = upload(add_garbage_tail(v_host, nhv, d_v), kv_dtype, input_shard_dims)
+                tt_out = call_sdpa(
+                    tt_q,
+                    tt_k,
+                    tt_v,
+                    logical_n,
+                    is_causal=True,
+                    is_balanced=False,
+                    p_buf_k=persistent_output_buffer_k,
+                    p_buf_v=persistent_output_buffer_v,
+                    program_config=program_config,
+                    compute_kernel_config=runtime.compute_kernel_config,
+                    ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+                    num_links=runtime.num_links,
+                    sp_axis=runtime.sp_axis,
+                    mesh_device=mesh_device,
+                    topology=runtime.topology,
+                    worker_sub_device_id=runtime.worker_sub_device_id,
+                    ccl_column=runtime.ccl_column,
+                    kv_actual_isl=kv_actual_isl,
+                    sliding_window_size=sliding_window_size,
+                )
+
+                cache_entries = mesh_device.num_program_cache_entries()
+                if cache_entries_after_first_call is None:
+                    assert cache_entries > 0
+                    cache_entries_after_first_call = cache_entries
+                else:
+                    assert cache_entries == cache_entries_after_first_call, (
+                        f"sliding KV-pad calls must reuse one physical-shape program; got {cache_entries} entries "
+                        f"for kv_actual_isl={kv_actual_isl}, expected {cache_entries_after_first_call}"
+                    )
+
+                out_host = ttnn.to_torch(
+                    tt_out,
+                    mesh_composer=ttnn.create_mesh_composer(
+                        mesh_device, ttnn.MeshComposerConfig(main_row_dim, main_col_dim)
+                    ),
+                )
+                out_valid_natural = out_host[:, :, valid_rows, :]
+                iteration_outputs.append(out_valid_natural)
+
+                if iteration == 0:
+                    natural_k = k_full[:, :, :logical_n, :].repeat_interleave(gqa_ratio, dim=1)
+                    natural_v = v_full[:, :, :logical_n, :].repeat_interleave(gqa_ratio, dim=1)
+                    ref_out = torch_chunked_causal_sdpa_reference(
+                        new_tokens_q,
+                        natural_k,
+                        natural_v,
+                        kv_actual_isl,
+                        sliding_window_size=sliding_window_size,
+                    )
+                    passed, pcc = comp_pcc(ref_out, out_valid_natural, pcc_threshold)
+                    rmse = torch.sqrt(((ref_out - out_valid_natural) ** 2).mean()).item()
+                    rmse_passed = rmse_threshold is None or rmse < rmse_threshold
+                    logger.info(
+                        f"sliding KV-pad B{batch_size} case {case_index}: kv_actual_isl={kv_actual_isl}, "
+                        f"logical_n={logical_n}, cache_slabs={num_cache_slabs}, "
+                        f"PCC={pcc}, RMSE={rmse:.6f} -> "
+                        f"{'PASS' if passed and rmse_passed else 'FAIL'}"
+                    )
+                    accuracy_results.append((case_index, kv_actual_isl, logical_n, passed, pcc, rmse_passed, rmse))
+
+            if reference_outputs is None:
+                reference_outputs = iteration_outputs
+            else:
+                for case_index, (expected, actual) in enumerate(zip(reference_outputs, iteration_outputs)):
+                    assert torch.equal(expected, actual), (
+                        f"sliding KV-pad cache replay is not bit-exact for B{batch_size}, "
+                        f"case={case_index}, iteration={iteration}"
+                    )
+
+        failures = [result for result in accuracy_results if not result[3] or not result[5]]
+        assert not failures, f"sliding KV-pad GQA accuracy failures for B{batch_size}: " + "; ".join(
+            f"case={case_index}, kv_actual_isl={kv_actual_isl}, logical_n={logical_n}, " f"PCC={pcc}, RMSE={rmse:.6f}"
+            for case_index, kv_actual_isl, logical_n, _, pcc, _, rmse in failures
+        )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
 
 
 def run_ring_mla_sdpa_chunked_kv_actual_isl_reuse_max_case(
@@ -2929,6 +3592,12 @@ def test_ring_joint_attention_kv_pad_aware_rotation_accuracy(case_name):
         seed=4321 + list(cases).index(case_name),
         chunk_size_local=chunk_size_local,
     )
+
+
+@pytest.mark.parametrize("batch_size", [1, 2], ids=["b1_production", "b2_sp8_sim"])
+def test_ring_joint_attention_sliding_kv_pad_reuse_gqa_accuracy_and_determinism(batch_size):
+    """Validate GPT-OSS sliding GQA against garbage-padded KV and cache-hit scalar updates."""
+    run_ring_joint_sdpa_sliding_kv_pad_reuse_case(MESH_CONFIG, batch_size=batch_size)
 
 
 def test_ring_mla_chunked_kv_actual_isl_indexed_reuse_max_accuracy_and_determinism():
@@ -3761,6 +4430,88 @@ def test_ring_joint_attention_sdpa_chunked_accuracy(model_name, qk_configs, chun
     )
 
 
+def test_ring_joint_attention_gpt_oss_chunked_sliding_boundary_accuracy():
+    """Validate the chunked sliding-window path across the cyclic device boundary."""
+    chunk_size = 2048
+    total_seq = 3 * chunk_size
+    final_chunk = total_seq // chunk_size - 1
+    model = ModelConfig(
+        name="gpt_oss_chunked_sliding_boundary",
+        nhq=1,
+        nhk=1,
+        nhv=1,
+        d_q=GPT_OSS_RING_SINK_CONFIG.head_dim,
+        d_k=GPT_OSS_RING_SINK_CONFIG.head_dim,
+        d_v=GPT_OSS_RING_SINK_CONFIG.head_dim,
+        is_causal=True,
+        q_dtype=ttnn.bfloat16,
+        kv_dtype=ttnn.bfloat16,
+        q_chunk_sizes=[64],
+        k_chunk_sizes=[128],
+        seq_len=chunk_size,
+    )
+
+    with mock.patch.dict(os.environ, {CHUNKED_PREFILL_CHUNK_ID_ENV: str(final_chunk)}):
+        run_ring_joint_sdpa_chunked(
+            MESH_CONFIG,
+            model,
+            chunk_size=chunk_size,
+            total_seq=total_seq,
+            qk_configs=[(64, 128)],
+            persistent_buffer_mode="exact_per_chunk",
+            sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+        )
+
+
+def test_ring_joint_attention_gpt_oss_chunked_sliding_multibatch_gqa_accuracy():
+    """Validate the B2 grouped schedule used by the native-SP8 GPT-OSS CI simulation."""
+    chunk_size = 1024
+    total_seq = 3 * chunk_size
+    final_chunk = total_seq // chunk_size - 1
+    model = ModelConfig(
+        name="gpt_oss_chunked_sliding_multibatch_gqa",
+        nhq=8,
+        nhk=1,
+        nhv=1,
+        d_q=GPT_OSS_RING_SINK_CONFIG.head_dim,
+        d_k=GPT_OSS_RING_SINK_CONFIG.head_dim,
+        d_v=GPT_OSS_RING_SINK_CONFIG.head_dim,
+        is_causal=True,
+        q_dtype=ttnn.bfloat16,
+        kv_dtype=ttnn.bfloat16,
+        q_chunk_sizes=[64],
+        k_chunk_sizes=[128],
+        seq_len=chunk_size,
+    )
+
+    with mock.patch.dict(os.environ, {CHUNKED_PREFILL_CHUNK_ID_ENV: str(final_chunk)}):
+        run_ring_joint_sdpa_chunked(
+            MESH_CONFIG,
+            model,
+            batch_size=2,
+            chunk_size=chunk_size,
+            total_seq=total_seq,
+            qk_configs=[(64, 128)],
+            persistent_buffer_mode="exact_per_chunk",
+            sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+        )
+
+        # Exercise cached-program replay separately from the PCC pass. Consuming the compact
+        # collective's readiness tokens per dispatch prevents a later call from observing a
+        # stale semaphore value before its one-hop K/V halo payload has arrived.
+        run_ring_joint_sdpa_chunked(
+            MESH_CONFIG,
+            model,
+            batch_size=2,
+            chunk_size=chunk_size,
+            total_seq=total_seq,
+            qk_configs=[(64, 128)],
+            num_iterations=3,
+            persistent_buffer_mode="exact_per_chunk",
+            sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+        )
+
+
 @pytest.mark.parametrize(
     "nhq, nhk, nhv, supported",
     [
@@ -4278,17 +5029,29 @@ def test_ring_joint_attention_minimax3_gqa_create_chunked_perf_table(
 
 
 def compute_chunked_prefill_perf_check_utilization(
-    mesh_config, model, chunk_size, perf_chunk, duration_ns, measured_core_count
+    mesh_config,
+    model,
+    chunk_size,
+    perf_chunk,
+    duration_ns,
+    measured_core_count,
+    batch_size=1,
+    sliding_window_size=None,
+    round_core_count_to_grid_rows=True,
 ):
     # Chunk geometry: q_per_dev Q rows attend to the full prefix (non-causal rectangle) plus
     # the current chunk's causal triangle. Folding the triangle into an effective K/V length
     # (prefix + chunk_size/2) makes compute_ring_joint_utilization's non-causal FLOPs exact.
-    q_per_dev = chunk_size // mesh_config.sp_size
+    q_per_dev = batch_size * chunk_size // mesh_config.sp_size
     prefix_k = perf_chunk * chunk_size
-    effective_kv = prefix_k + chunk_size // 2
+    effective_kv = sliding_window_size if sliding_window_size is not None else prefix_k + chunk_size // 2
 
     # Match perf-table effective_cores rounding (ignore non-multiple-of-grid-row CCL strays).
-    effective_cores = measured_core_count - measured_core_count % mesh_config.grid_rows
+    effective_cores = (
+        measured_core_count - measured_core_count % mesh_config.grid_rows
+        if round_core_count_to_grid_rows
+        else measured_core_count
+    )
     assert (
         effective_cores > 0
     ), f"effective_cores=0 (measured_core_count={measured_core_count}) - profiler output incomplete"
@@ -4297,6 +5060,237 @@ def compute_chunked_prefill_perf_check_utilization(
         q_per_dev, effective_kv, model.d_q, model.d_v, model.nhq, duration_ns, effective_cores, is_causal=False
     )
     return utilization, effective_cores
+
+
+def gpt_oss_chunked_active_cores(mesh_config, batch_size, chunk_size, q_chunk_size):
+    """Match the grouped sliding scheduler's real per-chip worker count."""
+    if os.environ.get("TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT") == "1":
+        return mesh_config.sdpa_cores
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    gqa_ratio = cfg.global_q_heads // cfg.tp_size // (cfg.global_kv_heads // cfg.tp_size)
+    local_q_chunks = chunk_size // mesh_config.sp_size // q_chunk_size
+    group_count = batch_size * local_q_chunks
+    if group_count >= mesh_config.sdpa_cores:
+        return mesh_config.sdpa_cores
+
+    block_count = mesh_config.sdpa_cores // gqa_ratio
+    if block_count < batch_size:
+        return mesh_config.sdpa_cores
+    active_blocks = 0
+    for batch in range(batch_size):
+        blocks_for_batch = block_count // batch_size + (batch < block_count % batch_size)
+        active_blocks += min(local_q_chunks, blocks_for_batch)
+    return active_blocks * gqa_ratio
+
+
+def prepare_gpt_oss_chunked_per_chip_perf_case():
+    """Build exact TP8/SP4 or a native-ring workload-equivalent per-chip simulation."""
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    if MESH_CONFIG.num_devices == cfg.tp_size * cfg.sp_size:
+        mesh_config = replace(MESH_CONFIG, tp_size=cfg.tp_size, sp_size=cfg.sp_size)
+    elif MESH_CONFIG.tp_size == 1 and MESH_CONFIG.sp_size in (cfg.sp_size, 2 * cfg.sp_size):
+        mesh_config = MESH_CONFIG
+    else:
+        pytest.skip(
+            "GPT-OSS chunked perf requires TP8/SP4 Galaxy, native SP4, or workload-equivalent native SP8; "
+            f"detected TP{MESH_CONFIG.tp_size}/SP{MESH_CONFIG.sp_size}"
+        )
+
+    production_local_q_heads = cfg.global_q_heads // cfg.tp_size
+    production_local_kv_heads = cfg.global_kv_heads // cfg.tp_size
+    assert mesh_config.sp_size % cfg.sp_size == 0
+    batch_size = mesh_config.sp_size // cfg.sp_size
+    model = ModelConfig(
+        name="gpt_oss_5k_q_55k_kv_per_chip_sim",
+        nhq=production_local_q_heads,
+        nhk=production_local_kv_heads,
+        nhv=production_local_kv_heads,
+        d_q=cfg.head_dim,
+        d_k=cfg.head_dim,
+        d_v=cfg.head_dim,
+        is_causal=True,
+        q_dtype=ttnn.bfloat16,
+        kv_dtype=ttnn.bfloat16,
+        q_chunk_sizes=list(GPT_OSS_CHUNKED_Q_CHUNKS),
+        k_chunk_sizes=list(GPT_OSS_CHUNKED_K_CHUNKS),
+        seq_len=GPT_OSS_CHUNKED_Q_SEQ_LEN,
+    )
+    chunk_size = GPT_OSS_CHUNKED_Q_SEQ_LEN
+    total_seq = GPT_OSS_CHUNKED_KV_SEQ_LEN
+    perf_chunk = total_seq // chunk_size - 1
+    assert total_seq % chunk_size == 0
+    assert chunk_size % mesh_config.sp_size == 0
+    local_q_seq = chunk_size // mesh_config.sp_size
+    assert all(local_q_seq % q_chunk == 0 for q_chunk in GPT_OSS_CHUNKED_Q_CHUNKS)
+    assert all(local_q_seq % k_chunk == 0 for k_chunk in GPT_OSS_CHUNKED_K_CHUNKS)
+    production_q_head_rows = production_local_q_heads * (chunk_size // cfg.sp_size)
+    simulated_q_head_rows = batch_size * model.nhq * (chunk_size // mesh_config.sp_size)
+    production_kv_head_rows = production_local_kv_heads * (total_seq // cfg.sp_size)
+    simulated_kv_head_rows = batch_size * model.nhk * (total_seq // mesh_config.sp_size)
+    assert simulated_q_head_rows == production_q_head_rows
+    assert simulated_kv_head_rows == production_kv_head_rows
+    return mesh_config, model, batch_size, chunk_size, total_seq, perf_chunk
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Production chunk sweep - skip on CI")
+@pytest.mark.timeout(1200)
+@skip_with_llk_assert("No need to verify LLK asserts for performance sweeps.")
+@skip_with_watcher("Watcher perturbs kernel timing; chunk rankings are not meaningful with it enabled.")
+def test_ring_joint_attention_gpt_oss_5k_q_55k_kv_chunk_sweep():
+    """Find Q/K chunks for GPT-OSS 5,120-token Q over 56,320-token logical K/V.
+
+    Production is TP8/SP4 with B1 and 8Q/1KV heads per chip. On the local TP1/SP8
+    topology, B2 compensates for the halved local sequence shard. This preserves aggregate
+    per-chip sharded Q/K/V input elements, attention-output elements, useful FLOPs, and the
+    one-local-KV-head GQA mode. The SP8 CCL path and B2 tensor geometry remain topology-specific.
+    This is causal chunked prefill with the GPT-OSS 128-token sliding
+    window and no attention sink. MiniMax keeps its existing dense chunked-prefill variants unchanged.
+    """
+    mesh_config, model, batch_size, chunk_size, total_seq, perf_chunk = prepare_gpt_oss_chunked_per_chip_perf_case()
+    candidates = list(product(GPT_OSS_CHUNKED_Q_CHUNKS, GPT_OSS_CHUNKED_K_CHUNKS))
+    samples_by_config = {}
+
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    try:
+
+        def measure_config(q_chunk_size, k_chunk_size, run_fn):
+            run_fn()
+            ttnn.synchronize_device(runtime.mesh_device)
+            samples = []
+            for _ in range(3):
+                duration_ns, _ = profile_ring_joint_runtime_duration_ns(runtime.mesh_device, run_fn)
+                samples.append(duration_ns)
+            samples_by_config[(q_chunk_size, k_chunk_size)] = samples
+            logger.info(
+                f"GPT-OSS per-chip sim B{batch_size} 5K-Q/55K-KV sweep "
+                f"q={q_chunk_size}, k={k_chunk_size}: "
+                f"median={median(samples) / 1e6:.3f} ms, samples_ns={samples}"
+            )
+
+        with mock.patch.dict(os.environ, {CHUNKED_PREFILL_CHUNK_ID_ENV: str(perf_chunk)}):
+            run_ring_joint_sdpa_chunked(
+                mesh_config,
+                model,
+                batch_size=batch_size,
+                chunk_size=chunk_size,
+                total_seq=total_seq,
+                qk_configs=candidates,
+                persistent_buffer_mode="reuse_max",
+                do_check=False,
+                reuse_kv_buffer=True,
+                sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+                runtime=runtime,
+                perf_measurement_callback=measure_config,
+            )
+
+        assert len(samples_by_config) == len(
+            candidates
+        ), f"Measured {len(samples_by_config)} of {len(candidates)} GPT-OSS Q/K candidates"
+        ranked = sorted(
+            (median(samples), q_chunk_size, k_chunk_size, samples)
+            for (q_chunk_size, k_chunk_size), samples in samples_by_config.items()
+        )
+        for rank, (duration_ns, q_chunk_size, k_chunk_size, samples) in enumerate(ranked, 1):
+            utilization, effective_cores = compute_chunked_prefill_perf_check_utilization(
+                mesh_config,
+                model,
+                chunk_size,
+                perf_chunk,
+                duration_ns,
+                gpt_oss_chunked_active_cores(mesh_config, batch_size, chunk_size, q_chunk_size),
+                batch_size=batch_size,
+                sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+                round_core_count_to_grid_rows=False,
+            )
+            logger.info(
+                f"GPT-OSS per-chip sim B{batch_size} rank {rank}: q={q_chunk_size}, k={k_chunk_size}, "
+                f"median={duration_ns / 1e6:.3f} ms, math_util={utilization:.2f}%, "
+                f"cores={effective_cores}, samples_ns={samples}"
+            )
+
+        winner = ranked[0]
+        logger.info(
+            f"GPT-OSS per-chip sim B{batch_size} TP{mesh_config.tp_size}/SP{mesh_config.sp_size} best chunks: "
+            f"q={winner[1]}, k={winner[2]}, median={winner[0] / 1e6:.3f} ms"
+        )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.timeout(600)
+@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
+@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+def test_ring_joint_attention_gpt_oss_5k_q_55k_kv_perf_check():
+    """CI gate for the sweep winner on exact TP8/SP4 or a per-chip-equivalent native ring.
+
+    Unlike the sweep, this test is intentionally enabled on CI. The minimum-utilization gate
+    is topology-portable across SP4 B1 and the local SP8 B2 simulation; tighten it to a symmetric
+    topology-specific band after the first SP4 CI/Galaxy calibration measurements are recorded.
+    """
+    mesh_config, model, batch_size, chunk_size, total_seq, perf_chunk = prepare_gpt_oss_chunked_per_chip_perf_case()
+    q_chunk_size, k_chunk_size = GPT_OSS_CHUNKED_PER_CHIP_BEST_CHUNKS
+    config_id = (
+        f"{get_test_case_id(model, q_chunk_size, k_chunk_size)}-chunk{chunk_size}"
+        f"-b{batch_size}-tp{mesh_config.tp_size}-sp{mesh_config.sp_size}-reuse_kv"
+    )
+
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    samples_ns = []
+    profiler_record_count = 0
+    try:
+
+        def measure_ci_config(_q_chunk_size, _k_chunk_size, run_fn):
+            nonlocal profiler_record_count
+            run_fn()
+            ttnn.synchronize_device(runtime.mesh_device)
+            for _ in range(10):
+                sample_ns, sample_records = profile_ring_joint_runtime_duration_ns(runtime.mesh_device, run_fn)
+                samples_ns.append(sample_ns)
+                profiler_record_count += len(sample_records)
+
+        with mock.patch.dict(os.environ, {CHUNKED_PREFILL_CHUNK_ID_ENV: str(perf_chunk)}):
+            run_ring_joint_sdpa_chunked(
+                mesh_config,
+                model,
+                batch_size=batch_size,
+                chunk_size=chunk_size,
+                total_seq=total_seq,
+                qk_configs=[(q_chunk_size, k_chunk_size)],
+                persistent_buffer_mode="reuse_max",
+                do_check=False,
+                reuse_kv_buffer=True,
+                sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+                runtime=runtime,
+                perf_measurement_callback=measure_ci_config,
+            )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+    assert len(samples_ns) == 10
+    duration_ns = median(samples_ns)
+    sorted_samples_ns = sorted(samples_ns)
+    p95_ns = sorted_samples_ns[math.ceil(0.95 * len(sorted_samples_ns)) - 1]
+    utilization, effective_cores = compute_chunked_prefill_perf_check_utilization(
+        mesh_config,
+        model,
+        chunk_size,
+        perf_chunk,
+        duration_ns,
+        gpt_oss_chunked_active_cores(mesh_config, batch_size, chunk_size, q_chunk_size),
+        batch_size=batch_size,
+        sliding_window_size=GPT_OSS_RING_SINK_CONFIG.sliding_window_size,
+        round_core_count_to_grid_rows=False,
+    )
+    logger.info(
+        f"GPT-OSS 5K-Q/55K-KV CI perf check {config_id}: median={duration_ns / 1e6:.3f} ms, "
+        f"min={min(samples_ns) / 1e6:.3f} ms, max={max(samples_ns) / 1e6:.3f} ms, "
+        f"p95={p95_ns / 1e6:.3f} ms, "
+        f"math_util={utilization:.2f}%, minimum={GPT_OSS_CHUNKED_PERF_MIN_UTIL:.2f}%, "
+        f"cores={effective_cores}, samples_ns={samples_ns}, profiler_records={profiler_record_count}"
+    )
+    assert GPT_OSS_CHUNKED_PERF_MIN_UTIL <= utilization <= 100.0, (
+        f"GPT-OSS chunked math utilization {utilization:.2f}% outside " f"[{GPT_OSS_CHUNKED_PERF_MIN_UTIL:.2f}%, 100%]"
+    )
 
 
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
@@ -4484,6 +5478,1047 @@ def test_ring_joint_attention_minimax3_gqa_chunked_perf_check(
         f"Math utilization {utilization:.2f}% outside band [{lower:.2f}, {upper:.2f}] "
         f"(expected {expected_util:.2f}%, margin +/- {RING_JOINT_PERF_MARGIN*100:.1f}%)"
     )
+
+
+# ============================================================================
+# GPT-OSS ATTENTION SINKS — OPERATOR-ONLY TP8/SP4 COVERAGE
+# ============================================================================
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Production chunk sweep - skip on CI")
+@skip_with_llk_assert("No need to verify LLK asserts for performance sweeps.")
+@skip_with_watcher("Watcher perturbs kernel timing; chunk rankings are not meaningful with it enabled.")
+def test_ring_joint_attention_sink_gpt_oss_tp8_sp4_chunk_sweep():
+    """Select Q/K chunks on the sink+window 128K production specialization, reusing one allocation set."""
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+    try:
+        local_seq_len = cfg.production_seq_len // cfg.sp_size
+        candidates = [
+            (q_chunk, k_chunk)
+            for q_chunk, k_chunk in product(GPT_OSS_RING_SINK_Q_CHUNKS, GPT_OSS_RING_SINK_K_CHUNKS)
+            if q_chunk % ttnn.TILE_SIZE == 0
+            and k_chunk % ttnn.TILE_SIZE == 0
+            and (local_seq_len // 2) % q_chunk == 0
+            and local_seq_len % k_chunk == 0
+        ]
+        screened = []
+        for q_chunk, k_chunk in candidates:
+            case.run(q_chunk, k_chunk)
+            ttnn.synchronize_device(case.runtime.mesh_device)
+            duration_ns, _ = profile_ring_joint_runtime_duration_ns(
+                case.runtime.mesh_device, lambda q=q_chunk, k=k_chunk: case.run(q, k)
+            )
+            screened.append((duration_ns, q_chunk, k_chunk))
+            logger.info(f"GPT-OSS TP8/SP4 sweep screen q={q_chunk}, k={k_chunk}: {duration_ns / 1e6:.3f} ms")
+
+        finalists = sorted(screened)[:3]
+        ranked = []
+        for _, q_chunk, k_chunk in finalists:
+            samples = []
+            for _ in range(3):
+                duration_ns, _ = profile_ring_joint_runtime_duration_ns(
+                    case.runtime.mesh_device, lambda q=q_chunk, k=k_chunk: case.run(q, k)
+                )
+                samples.append(duration_ns)
+            ranked.append((median(samples), q_chunk, k_chunk, samples))
+
+        ranked.sort()
+        assert ranked, "GPT-OSS TP8/SP4 chunk sweep produced no legal results"
+        for rank, (duration_ns, q_chunk, k_chunk, samples) in enumerate(ranked, 1):
+            logger.info(
+                f"GPT-OSS TP8/SP4 sweep rank {rank}: q={q_chunk}, k={k_chunk}, "
+                f"median={duration_ns / 1e6:.3f} ms, samples_ns={samples}"
+            )
+        winner = ranked[0][1:3]
+        logger.info(f"Set GPT_OSS_TP8_SP4_BEST_CHUNKS = {winner}")
+        if GPT_OSS_TP8_SP4_BEST_CHUNKS is not None:
+            assert winner == GPT_OSS_TP8_SP4_BEST_CHUNKS, (
+                f"Committed GPT-OSS TP8/SP4 chunks {GPT_OSS_TP8_SP4_BEST_CHUNKS} no longer win; " f"remeasured {winner}"
+            )
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
+
+
+@pytest.mark.timeout(2700)
+@skip_with_llk_assert("No need to verify LLK asserts for production calibration.")
+@skip_with_watcher("Watcher perturbs kernel timing; production calibration is profiler-only.")
+def test_ring_joint_attention_sink_gpt_oss_tp8_sp4_calibration():
+    """Produce the complete TP8/SP4 handoff from one scheduled Galaxy run.
+
+    This deliberately does not depend on the as-yet-unset production constants: it first
+    selects the sink-enabled winner, then measures the compact, independent-Q-once, and dense
+    paths at identical geometry. The log lines are directly pasteable into the three committed
+    calibration constants after this test passes on a 32-chip Blackhole Galaxy.
+    """
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    local_seq_len = cfg.production_seq_len // cfg.sp_size
+    candidates = [
+        (q_chunk, k_chunk)
+        for q_chunk, k_chunk in product(GPT_OSS_RING_SINK_Q_CHUNKS, GPT_OSS_RING_SINK_K_CHUNKS)
+        if (local_seq_len // 2) % q_chunk == 0 and local_seq_len % k_chunk == 0
+    ]
+    assert candidates
+
+    def measure(case, q_chunk, k_chunk, *, sink_enabled, sample_count):
+        case.run(q_chunk, k_chunk, attention_sink=sink_enabled)
+        ttnn.synchronize_device(case.runtime.mesh_device)
+        return [
+            profile_ring_joint_runtime_duration_ns(
+                case.runtime.mesh_device,
+                lambda: case.run(q_chunk, k_chunk, attention_sink=sink_enabled),
+            )[0]
+            for _ in range(sample_count)
+        ]
+
+    def run_compact_calibration(case):
+        screened = []
+        for q_chunk, k_chunk in candidates:
+            samples = measure(case, q_chunk, k_chunk, sink_enabled=True, sample_count=3)
+            screened.append((median(samples), q_chunk, k_chunk, samples))
+            logger.info(
+                f"GPT-OSS TP8/SP4 calibration screen q={q_chunk}, k={k_chunk}: "
+                f"median={median(samples) / 1e6:.3f} ms, samples_ns={samples}"
+            )
+
+        ranked = []
+        for _, q_chunk, k_chunk, _ in sorted(screened)[:4]:
+            samples = measure(case, q_chunk, k_chunk, sink_enabled=True, sample_count=10)
+            ranked.append((median(samples), q_chunk, k_chunk, samples))
+        ranked.sort()
+        for rank, (duration_ns, q_chunk, k_chunk, samples) in enumerate(ranked, 1):
+            summary = summarize_duration_samples(samples)
+            logger.info(
+                f"GPT-OSS TP8/SP4 calibration rank {rank}: q={q_chunk}, k={k_chunk}, "
+                f"median/min/max/p95={summary['median'] / 1e6:.3f}/{summary['min'] / 1e6:.3f}/"
+                f"{summary['max'] / 1e6:.3f}/{summary['p95'] / 1e6:.3f} ms, samples_ns={samples}"
+            )
+
+        _, q_chunk, k_chunk, _ = ranked[0]
+        winner = (q_chunk, k_chunk)
+        if GPT_OSS_TP8_SP4_BEST_CHUNKS is not None:
+            assert winner == GPT_OSS_TP8_SP4_BEST_CHUNKS, (
+                f"Committed GPT-OSS TP8/SP4 chunks {GPT_OSS_TP8_SP4_BEST_CHUNKS} no longer win; " f"remeasured {winner}"
+            )
+
+        compact_samples = {}
+        compact_summaries = {}
+        for sink_enabled in (False, True):
+            compact_samples[sink_enabled] = measure(case, q_chunk, k_chunk, sink_enabled=sink_enabled, sample_count=10)
+            compact_summaries[sink_enabled] = summarize_duration_samples(compact_samples[sink_enabled])
+
+        phase_max_ns, counter_maxima, counter_max_ns = capture_ring_joint_phase_profile(
+            case.runtime.mesh_device,
+            lambda: case.run(q_chunk, k_chunk, attention_sink=True),
+        )
+        halo_transport_ns = max(phase_max_ns["RJ_GATHER_READER"], phase_max_ns["RJ_GATHER_WRITER"])
+        assert (
+            halo_transport_ns <= 250_000
+        ), f"Compact halo transport {halo_transport_ns / 1e6:.3f} ms exceeds the 0.250 ms production gate"
+        assert counter_maxima.get("RJ_GQA_RECEIVER_WAIT_CYCLES", 0) == 0
+        assert counter_maxima.get("RJ_GQA_INJECTOR_WAIT_CYCLES", 0) == 0
+        return (
+            winner,
+            compact_samples,
+            compact_summaries,
+            phase_max_ns,
+            counter_maxima,
+            counter_max_ns,
+            halo_transport_ns,
+        )
+
+    compact_env = {
+        "TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK": "0",
+        "TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT": "0",
+    }
+    with mock.patch.dict(os.environ, compact_env):
+        compact_case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+        try:
+            (
+                winner,
+                compact_samples,
+                compact_summaries,
+                phase_max_ns,
+                counter_maxima,
+                counter_max_ns,
+                halo_transport_ns,
+            ) = run_compact_calibration(compact_case)
+        finally:
+            close_ring_joint_sdpa_runtime(compact_case.runtime)
+
+    q_chunk, k_chunk = winner
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK": "0",
+            "TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT": "1",
+        },
+    ):
+        independent_case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+        try:
+            independent_samples = measure(independent_case, q_chunk, k_chunk, sink_enabled=True, sample_count=10)
+            independent_summary = summarize_duration_samples(independent_samples)
+        finally:
+            close_ring_joint_sdpa_runtime(independent_case.runtime)
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK": "1",
+            "TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT": "0",
+        },
+    ):
+        dense_case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+        try:
+            dense_samples = measure(dense_case, q_chunk, k_chunk, sink_enabled=True, sample_count=10)
+            dense_summary = summarize_duration_samples(dense_samples)
+        finally:
+            close_ring_joint_sdpa_runtime(dense_case.runtime)
+
+    compact_enabled = compact_summaries[True]
+    expected_duration_ns = int(round(compact_enabled["median"]))
+    expected_p95_ns = int(compact_enabled["p95"])
+    logger.info(
+        "GPT-OSS TP8/SP4 CALIBRATION HANDOFF:\n"
+        f"GPT_OSS_TP8_SP4_BEST_CHUNKS = {winner}\n"
+        f"GPT_OSS_TP8_SP4_EXPECTED_SINK_DURATION_NS = {expected_duration_ns}\n"
+        f"GPT_OSS_TP8_SP4_EXPECTED_SINK_P95_NS = {expected_p95_ns}\n"
+        f"compact_sink_disabled={compact_summaries[False]}, samples_ns={compact_samples[False]}\n"
+        f"compact_sink_enabled={compact_enabled}, samples_ns={compact_samples[True]}\n"
+        f"independent_sink_enabled={independent_summary}, samples_ns={independent_samples}\n"
+        f"dense_sink_enabled={dense_summary}, samples_ns={dense_samples}\n"
+        f"phase_max_ns={phase_max_ns}, halo_transport_ns={halo_transport_ns}, "
+        f"counter_max_cycles={counter_maxima}, counter_max_ns={counter_max_ns}"
+    )
+    assert compact_enabled["median"] <= dense_summary["median"] * 0.85, (
+        f"Compact median {compact_enabled['median'] / 1e6:.3f} ms did not improve at least 15% "
+        f"over dense {dense_summary['median'] / 1e6:.3f} ms"
+    )
+    assert compact_enabled["p95"] <= dense_summary["p95"] * 1.10, (
+        f"Compact p95 {compact_enabled['p95'] / 1e6:.3f} ms regressed by more than 10% "
+        f"from dense {dense_summary['p95'] / 1e6:.3f} ms"
+    )
+    assert compact_enabled["median"] <= independent_summary["median"] * 0.85, (
+        f"Grouped median {compact_enabled['median'] / 1e6:.3f} ms did not improve at least 15% "
+        f"over independent Q-once {independent_summary['median'] / 1e6:.3f} ms"
+    )
+    assert compact_enabled["p95"] <= independent_summary["p95"] * 1.10, (
+        f"Grouped p95 {compact_enabled['p95'] / 1e6:.3f} ms regressed by more than 10% "
+        f"from independent Q-once {independent_summary['p95'] / 1e6:.3f} ms"
+    )
+
+
+def test_ring_joint_attention_sink_gpt_oss_balanced_accuracy():
+    """Exercise the balanced last-iteration normalize-only sink route on all eight TP shards."""
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    q_chunk, k_chunk = 64, 128
+    coarse = cfg.compact_seq_len // (2 * cfg.sp_size)
+    positions = (
+        0,
+        cfg.sliding_window_size - 1,
+        cfg.sliding_window_size,
+        coarse - 1,
+        coarse,
+        coarse + cfg.sliding_window_size - 1,
+        cfg.compact_seq_len - 1,
+    )
+    case = prepare_gpt_oss_ring_sink_case(
+        mesh_config, cfg.compact_seq_len, is_balanced=True, reference_positions=positions
+    )
+    try:
+        tt_out = case.run(q_chunk, k_chunk)
+        actual = collect_gpt_oss_sampled_rows(case, tt_out)
+        expected = torch_gpt_oss_attention_sink_sampled_rows(case)
+        assert torch.isfinite(actual).all()
+        assert actual.shape == expected.shape == (1, cfg.global_q_heads, len(positions), cfg.head_dim)
+        assert_pcc_rmse(expected, actual, 0.99, 0.03, "GPT-OSS balanced attention-sink sampled output")
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
+
+
+def test_ring_joint_attention_sink_gpt_oss_sparse_reader_chain_bypass():
+    """Sliding readers with split-head work must bypass K/V chains and prune DRAM reads without hanging."""
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    seq_len = 4096
+    q_chunk, k_chunk = 64, 128
+    coarse = seq_len // (2 * mesh_config.sp_size)
+    positions = (
+        0,
+        cfg.sliding_window_size - 1,
+        cfg.sliding_window_size,
+        coarse - 1,
+        coarse,
+        coarse + cfg.sliding_window_size - 1,
+        seq_len - 1,
+    )
+    case = prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, is_balanced=True, reference_positions=positions)
+    try:
+        tt_out = case.run(q_chunk, k_chunk)
+        actual = collect_gpt_oss_sampled_rows(case, tt_out)
+        expected = torch_gpt_oss_attention_sink_sampled_rows(case)
+        assert torch.isfinite(actual).all()
+        assert actual.shape == expected.shape == (1, cfg.global_q_heads, len(positions), cfg.head_dim)
+        assert_pcc_rmse(expected, actual, 0.99, 0.03, "GPT-OSS sparse-reader chain-bypass output")
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
+
+
+@pytest.mark.skipif(MESH_CONFIG.num_devices != 8, reason="Local production-per-chip GQA validation requires 8 devices")
+@pytest.mark.parametrize("force_independent", [False, True], ids=["grouped_gqa", "independent_fallback"])
+def test_ring_joint_attention_sink_gpt_oss_sliding_gqa_row_mcast(force_independent):
+    """Exercise the production 8Q:1KV per-chip sliding multicast schedule on the local SP8 topology."""
+    requested_independent = os.environ.get("TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT") == "1"
+    if requested_independent != force_independent:
+        pytest.skip("Select this specialization with TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT=1")
+
+    global GPT_OSS_RING_SINK_CONFIG
+    original_cfg = GPT_OSS_RING_SINK_CONFIG
+    GPT_OSS_RING_SINK_CONFIG = replace(original_cfg, global_q_heads=8, global_kv_heads=1, tp_size=1, sp_size=8)
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    mesh_config = replace(MESH_CONFIG, tp_size=1, sp_size=8)
+    seq_len = 4096
+    positions = (0, cfg.sliding_window_size - 1, seq_len // 2, seq_len - 1)
+    case = None
+    try:
+        case = prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, is_balanced=True, reference_positions=positions)
+        tt_out = case.run(64, 128)
+        actual = collect_gpt_oss_sampled_rows(case, tt_out)
+        repeated_tt_out = tt_out
+        for _ in range(99):
+            repeated_tt_out = case.run(64, 128)
+        repeated = collect_gpt_oss_sampled_rows(case, repeated_tt_out)
+        expected = torch_gpt_oss_attention_sink_sampled_rows(case)
+        assert torch.isfinite(actual).all()
+        assert torch.equal(
+            actual, repeated
+        ), "Sliding GQA multicast must reset phases across 100 consecutive dispatches"
+        assert_pcc_rmse(expected, actual, 0.99, 0.03, "GPT-OSS production-per-chip sliding GQA multicast")
+    finally:
+        if case is not None:
+            close_ring_joint_sdpa_runtime(case.runtime)
+        GPT_OSS_RING_SINK_CONFIG = original_cfg
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Production-per-chip sliding chunk sweep - skip on CI")
+@pytest.mark.skipif(MESH_CONFIG.num_devices != 8, reason="Local production-per-chip sliding sweep requires 8 devices")
+@pytest.mark.timeout(1200)
+@skip_with_llk_assert("No need to verify LLK asserts for performance sweeps.")
+@skip_with_watcher("Watcher perturbs kernel timing; chunk rankings are not meaningful with it enabled.")
+def test_ring_joint_attention_sink_gpt_oss_sliding_per_chip_chunk_sweep():
+    """Tune the sliding path with production-equivalent local heads and sequence work on SP8."""
+    global GPT_OSS_RING_SINK_CONFIG
+    original_cfg = GPT_OSS_RING_SINK_CONFIG
+    GPT_OSS_RING_SINK_CONFIG = replace(original_cfg, global_q_heads=8, global_kv_heads=1, tp_size=1, sp_size=8)
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    mesh_config = replace(MESH_CONFIG, tp_size=1, sp_size=8)
+    production_local_seq_len = original_cfg.production_seq_len // original_cfg.sp_size
+    seq_len = production_local_seq_len * mesh_config.sp_size
+    case = None
+    try:
+        case = prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, is_balanced=True)
+        candidates = [
+            (q_chunk, k_chunk)
+            for q_chunk, k_chunk in product(GPT_OSS_RING_SINK_Q_CHUNKS, GPT_OSS_RING_SINK_K_CHUNKS)
+            if (production_local_seq_len // 2) % q_chunk == 0 and production_local_seq_len % k_chunk == 0
+        ]
+        screened = []
+        for q_chunk, k_chunk in candidates:
+            case.run(q_chunk, k_chunk)
+            ttnn.synchronize_device(case.runtime.mesh_device)
+            duration_ns, _ = profile_ring_joint_runtime_duration_ns(
+                case.runtime.mesh_device, lambda q=q_chunk, k=k_chunk: case.run(q, k)
+            )
+            screened.append((duration_ns, q_chunk, k_chunk))
+            logger.info(f"GPT-OSS local sliding sweep q={q_chunk}, k={k_chunk}: {duration_ns / 1e6:.3f} ms")
+
+        ranked = []
+        for _, q_chunk, k_chunk in sorted(screened)[:3]:
+            samples = [
+                profile_ring_joint_runtime_duration_ns(
+                    case.runtime.mesh_device, lambda q=q_chunk, k=k_chunk: case.run(q, k)
+                )[0]
+                for _ in range(10)
+            ]
+            ranked.append((median(samples), q_chunk, k_chunk, samples))
+
+        ranked.sort()
+        assert ranked
+        for rank, (duration_ns, q_chunk, k_chunk, samples) in enumerate(ranked, 1):
+            logger.info(
+                f"GPT-OSS local sliding rank {rank}: q={q_chunk}, k={k_chunk}, "
+                f"median={duration_ns / 1e6:.3f} ms, min={min(samples) / 1e6:.3f} ms, "
+                f"max={max(samples) / 1e6:.3f} ms, samples_ns={samples}"
+            )
+    finally:
+        if case is not None:
+            close_ring_joint_sdpa_runtime(case.runtime)
+        GPT_OSS_RING_SINK_CONFIG = original_cfg
+
+
+@pytest.mark.skipif(
+    MESH_CONFIG.num_devices != 8, reason="Local production-per-chip sliding perf check requires 8 devices"
+)
+@pytest.mark.timeout(600)
+@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
+@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@pytest.mark.parametrize("force_independent", [False, True], ids=["grouped_gqa", "independent_fallback"])
+def test_ring_joint_attention_sink_gpt_oss_sliding_per_chip_perf_check(force_independent):
+    """CI gate for production-equivalent per-chip sliding work on the native SP8 ring."""
+    requested_independent = os.environ.get("TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT") == "1"
+    if requested_independent != force_independent:
+        pytest.skip("Select this specialization with TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT=1")
+
+    global GPT_OSS_RING_SINK_CONFIG
+    original_cfg = GPT_OSS_RING_SINK_CONFIG
+    GPT_OSS_RING_SINK_CONFIG = replace(original_cfg, global_q_heads=8, global_kv_heads=1, tp_size=1, sp_size=8)
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    mesh_config = replace(MESH_CONFIG, tp_size=1, sp_size=8)
+    production_local_seq_len = original_cfg.production_seq_len // original_cfg.sp_size
+    seq_len = production_local_seq_len * mesh_config.sp_size
+    q_chunk, k_chunk = GPT_OSS_LOCAL_SLIDING_BEST_CHUNKS
+    case = None
+    try:
+        case = prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, is_balanced=True)
+        case.run(q_chunk, k_chunk)
+        ttnn.synchronize_device(case.runtime.mesh_device)
+        samples = [
+            profile_ring_joint_runtime_duration_ns(case.runtime.mesh_device, lambda: case.run(q_chunk, k_chunk))[0]
+            for _ in range(10)
+        ]
+        duration_ns = median(samples)
+        sorted_samples = sorted(samples)
+        p95_ns = sorted_samples[math.ceil(0.95 * len(sorted_samples)) - 1]
+        required_fpu_ops_max_chip = (
+            4 * cfg.head_dim * cfg.global_q_heads * production_local_seq_len * cfg.sliding_window_size
+        )
+        valid_pairs_global = (
+            seq_len * cfg.sliding_window_size - cfg.sliding_window_size * (cfg.sliding_window_size - 1) // 2
+        )
+        required_fpu_ops_total = 4 * cfg.head_dim * cfg.global_q_heads * valid_pairs_global
+        constants = ARCH_CONSTANTS["blackhole"]
+        math_utilization = (
+            100
+            * required_fpu_ops_max_chip
+            / (mesh_config.sdpa_cores * duration_ns * constants["clock_ghz"] * constants["mm_flops_per_cycle_per_core"])
+        )
+        specialization = "independent fallback" if force_independent else "balanced retained GQA"
+        logger.info(
+            f"GPT-OSS local sliding {specialization} perf "
+            f"q={q_chunk}, k={k_chunk}: "
+            f"median={duration_ns / 1e6:.3f} ms, min={min(samples) / 1e6:.3f} ms, "
+            f"max={max(samples) / 1e6:.3f} ms, p95={p95_ns / 1e6:.3f} ms, "
+            f"required_fpu_ops_total={required_fpu_ops_total}, "
+            f"required_fpu_ops_max_chip={required_fpu_ops_max_chip}, "
+            f"math_util={math_utilization:.2f}%, samples_ns={samples}"
+        )
+        if not force_independent:
+            assert duration_ns <= GPT_OSS_LOCAL_SLIDING_EXPECTED_NS * 1.10
+    finally:
+        if case is not None:
+            close_ring_joint_sdpa_runtime(case.runtime)
+        GPT_OSS_RING_SINK_CONFIG = original_cfg
+
+
+@pytest.mark.skipif(MESH_CONFIG.num_devices != 8, reason="Local compact halo validation requires 8 devices")
+def test_ring_joint_attention_sink_gpt_oss_sliding_halo_payload_exact():
+    """Verify exact compact K/V halo placement, untouched padding, and cache-hit address repatching."""
+    global GPT_OSS_RING_SINK_CONFIG
+    original_cfg = GPT_OSS_RING_SINK_CONFIG
+    GPT_OSS_RING_SINK_CONFIG = replace(original_cfg, global_q_heads=8, global_kv_heads=1, tp_size=1, sp_size=8)
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    mesh_config = replace(MESH_CONFIG, tp_size=1, sp_size=8)
+    # The fixture sizes scratch for the largest swept K chunk (512 tokens).
+    # A 16K sequence gives each balanced half 1024 tokens, so every sweep
+    # candidate uses the compact two-slot allocation rather than dense fallback.
+    seq_len = 16384
+    q_chunk, k_chunk = 64, 128
+    halo_tokens = math.ceil((cfg.sliding_window_size - 1) / k_chunk) * k_chunk
+    coarse_tokens = seq_len // (2 * mesh_config.sp_size)
+    case = None
+    try:
+        case = prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, is_balanced=True, reference_positions=(0,))
+        max_halo_tokens = math.ceil((cfg.sliding_window_size - 1) / max(GPT_OSS_RING_SINK_K_CHUNKS)) * max(
+            GPT_OSS_RING_SINK_K_CHUNKS
+        )
+        assert max_halo_tokens < coarse_tokens
+        persistent_seq_len = 2 * max_halo_tokens
+        mesh_device = case.runtime.mesh_device
+        mesh_device.enable_program_cache()
+        mesh_device.clear_program_cache()
+
+        def verify_compact_payload(persistent_tensor, natural_reference, tensor_name):
+            local_tensors = ttnn.get_device_tensors(persistent_tensor)
+            assert len(local_tensors) == mesh_config.sp_size
+            for device_index, local_tensor in enumerate(local_tensors):
+                actual = ttnn.to_torch(local_tensor)
+                assert actual.shape[2] == persistent_seq_len
+                expected = torch.zeros_like(actual)
+                next_slot_start = actual.shape[2] // 2
+                assert next_slot_start >= halo_tokens
+
+                if device_index > 0:
+                    previous_early_coarse = device_index - 1
+                    source_end = (previous_early_coarse + 1) * coarse_tokens
+                    expected[:, :, :halo_tokens, :] = natural_reference[
+                        :, :, source_end - halo_tokens : source_end, :
+                    ].to(expected.dtype)
+
+                if device_index + 1 < mesh_config.sp_size:
+                    next_late_coarse = 2 * mesh_config.sp_size - 2 - device_index
+                    source_end = (next_late_coarse + 1) * coarse_tokens
+                    expected[:, :, next_slot_start : next_slot_start + halo_tokens, :] = natural_reference[
+                        :, :, source_end - halo_tokens : source_end, :
+                    ].to(expected.dtype)
+
+                if not torch.equal(actual, expected):
+                    mismatch = torch.nonzero(actual != expected, as_tuple=False)
+                    nonzero = torch.nonzero(actual, as_tuple=False)
+                    first = mismatch[0].tolist()
+                    first_index = tuple(first)
+                    pytest.fail(
+                        f"{tensor_name} compact halo mismatch on SP device {device_index}; "
+                        f"shape={list(actual.shape)}, actual_nonzero_rows="
+                        f"[{nonzero[:, 2].min().item()}, {nonzero[:, 2].max().item()}], "
+                        f"mismatches={mismatch.shape[0]}, actual_nonzero={torch.count_nonzero(actual).item()}, "
+                        f"expected_nonzero={torch.count_nonzero(expected).item()}, first_index={first}, "
+                        f"actual={actual[first_index].item()}, expected={expected[first_index].item()}"
+                    )
+
+        case.run(q_chunk, k_chunk)
+        ttnn.synchronize_device(mesh_device)
+        verify_compact_payload(case.persistent_k, case.reference_k, "K")
+        verify_compact_payload(case.persistent_v, case.reference_v, "V")
+        entries_after_first = mesh_device.num_program_cache_entries()
+        assert entries_after_first > 0
+
+        persistent_dims = [None, None]
+        persistent_dims[case.runtime.tp_axis] = 1
+
+        def new_scratch_buffer():
+            return ttnn.from_torch(
+                torch.zeros(BATCH_SIZE, cfg.global_kv_heads, persistent_seq_len, cfg.head_dim, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    mesh_device, mesh_shape=tuple(mesh_device.shape), dims=persistent_dims
+                ),
+            )
+
+        old_persistent_k = case.persistent_k
+        old_persistent_v = case.persistent_v
+        case.persistent_k = new_scratch_buffer()
+        case.persistent_v = new_scratch_buffer()
+        case.run(q_chunk, k_chunk)
+        ttnn.synchronize_device(mesh_device)
+        assert mesh_device.num_program_cache_entries() == entries_after_first
+        verify_compact_payload(case.persistent_k, case.reference_k, "repatched K")
+        verify_compact_payload(case.persistent_v, case.reference_v, "repatched V")
+        del old_persistent_k, old_persistent_v
+    finally:
+        if case is not None:
+            close_ring_joint_sdpa_runtime(case.runtime, clear_program_cache=True)
+        GPT_OSS_RING_SINK_CONFIG = original_cfg
+
+
+@pytest.mark.skipif(MESH_CONFIG.num_devices != 8, reason="Local dense-fallback validation requires 8 devices")
+def test_ring_joint_attention_sink_gpt_oss_sliding_dense_fallback_accuracy():
+    """Keep the same-checkout dense all-gather calibration fallback correct and selectable."""
+    if os.environ.get("TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK") != "1":
+        pytest.skip("Select this calibration path with TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK=1")
+
+    global GPT_OSS_RING_SINK_CONFIG
+    original_cfg = GPT_OSS_RING_SINK_CONFIG
+    GPT_OSS_RING_SINK_CONFIG = replace(original_cfg, global_q_heads=8, global_kv_heads=1, tp_size=1, sp_size=8)
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    mesh_config = replace(MESH_CONFIG, tp_size=1, sp_size=8)
+    seq_len = 16384
+    positions = (0, cfg.sliding_window_size - 1, seq_len // 2, seq_len - 1)
+    case = None
+    try:
+        case = prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, is_balanced=True, reference_positions=positions)
+        assert ttnn.get_device_tensors(case.persistent_k)[0].shape[2] == seq_len
+        tt_out = case.run(64, 128)
+        actual = collect_gpt_oss_sampled_rows(case, tt_out)
+        expected = torch_gpt_oss_attention_sink_sampled_rows(case)
+        assert torch.isfinite(actual).all()
+        assert_pcc_rmse(expected, actual, 0.99, 0.03, "GPT-OSS forced dense sliding fallback")
+    finally:
+        if case is not None:
+            close_ring_joint_sdpa_runtime(case.runtime)
+        GPT_OSS_RING_SINK_CONFIG = original_cfg
+
+
+@pytest.mark.skipif(MESH_CONFIG.num_devices != 8, reason="Local sliding traffic validation requires 8 devices")
+@pytest.mark.parametrize("force_independent", [False, True], ids=["grouped_gqa", "independent_fallback"])
+def test_ring_joint_attention_sink_gpt_oss_sliding_traffic_counters(force_independent):
+    """Prove compact sliding Q-once and finalization traffic from device-profiler counters."""
+    required_profiler_env = {
+        "TT_METAL_DEVICE_PROFILER": "1",
+        "TT_METAL_PROFILER_MID_RUN_DUMP": "1",
+    }
+    missing = [name for name, value in required_profiler_env.items() if os.environ.get(name) != value]
+    if missing:
+        pytest.skip(f"Requires profiler mid-run collection: {', '.join(missing)}")
+
+    # The host debug selector is outside the public operation hash, so grouped and fallback
+    # specializations must be collected in separate pytest processes. This also mirrors how the
+    # safe wrapper is used for performance calibration.
+    requested_independent = os.environ.get("TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT") == "1"
+    requested_same_core = os.environ.get("TT_RING_JOINT_FORCE_SLIDING_GQA_SAME_CORE") == "1"
+    if requested_independent != force_independent:
+        pytest.skip("Select this specialization with TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT=1")
+
+    global GPT_OSS_RING_SINK_CONFIG
+    original_cfg = GPT_OSS_RING_SINK_CONFIG
+    GPT_OSS_RING_SINK_CONFIG = replace(original_cfg, global_q_heads=8, global_kv_heads=1, tp_size=1, sp_size=8)
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    mesh_config = replace(MESH_CONFIG, tp_size=1, sp_size=8)
+    seq_len = 16384
+    q_chunk, k_chunk = 64, 128
+    case = None
+    try:
+        case = prepare_gpt_oss_ring_sink_case(mesh_config, seq_len, is_balanced=True)
+        mesh_device = case.runtime.mesh_device
+        ttnn.synchronize_device(mesh_device)
+
+        # Fixture uploads are separate programs. Drain them first so the measured slice contains
+        # only the fused gather + ring-joint dispatch and cannot overflow fixed profiler slots.
+        ttnn.ReadDeviceProfiler(mesh_device)
+        from tracy.common import PROFILER_DEVICE_SIDE_LOG, PROFILER_LOGS_DIR
+
+        device_log = Path(PROFILER_LOGS_DIR) / PROFILER_DEVICE_SIDE_LOG
+        baseline_lines = device_log.read_text().splitlines() if device_log.exists() else []
+
+        case.run(q_chunk, k_chunk)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+
+        all_lines = device_log.read_text().splitlines()
+        assert len(all_lines) > len(baseline_lines), "Profiler did not append sliding dispatch records"
+        header = [field.strip() for field in all_lines[1].split(",")]
+        rows = csv.DictReader(all_lines[len(baseline_lines) :], fieldnames=header, skipinitialspace=True)
+        totals = {}
+        per_chip_totals = {}
+        per_core_values = {}
+        phase_starts = {}
+        phase_durations = {}
+        for row in rows:
+            zone_name = row["zone name"].strip()
+            event_type = row["type"].strip()
+            if zone_name.startswith("RJ_") and event_type in ("ZONE_START", "ZONE_END"):
+                phase_key = (
+                    row["PCIe slot"].strip(),
+                    row["core_x"].strip(),
+                    row["core_y"].strip(),
+                    row["RISC processor type"].strip(),
+                    row["timer_id"].strip(),
+                    zone_name,
+                )
+                timestamp = int(row["time[cycles since reset]"])
+                if event_type == "ZONE_START":
+                    phase_starts[phase_key] = timestamp
+                elif phase_key in phase_starts:
+                    phase_durations.setdefault(zone_name, []).append(timestamp - phase_starts.pop(phase_key))
+                continue
+            if not zone_name.startswith("RJ_") or event_type not in ("TS_DATA", "TS_DATA_16B"):
+                continue
+            value = int(row["data"])
+            totals[zone_name] = totals.get(zone_name, 0) + value
+            chip_totals = per_chip_totals.setdefault(int(row["PCIe slot"]), {})
+            chip_totals[zone_name] = chip_totals.get(zone_name, 0) + value
+            core_key = (
+                int(row["PCIe slot"]),
+                int(row["core_x"]),
+                int(row["core_y"]),
+                row["RISC processor type"].strip(),
+            )
+            per_core_values.setdefault(core_key, {})[zone_name] = value
+
+        q_work_items = BATCH_SIZE * cfg.global_q_heads * (seq_len // q_chunk)
+        q_chunk_tiles = q_chunk // ttnn.TILE_SIZE
+        head_dim_tiles = cfg.head_dim // ttnn.TILE_SIZE
+        tile_bytes = ttnn.TILE_SIZE * ttnn.TILE_SIZE * 2
+        local_q_chunks = seq_len // mesh_config.sp_size // q_chunk
+        gqa_ratio = cfg.global_q_heads // cfg.global_kv_heads
+        grouped_block_count = mesh_config.sdpa_cores // gqa_ratio
+        expected_sink_reads = (
+            q_work_items
+            if force_independent or requested_same_core
+            else mesh_config.num_devices * min(local_q_chunks, grouped_block_count) * gqa_ratio
+        )
+        expected = {
+            "RJ_Q_DRAM_READ_WORK_ITEMS": q_work_items,
+            "RJ_Q_DRAM_READ_BYTES": q_work_items * q_chunk_tiles * head_dim_tiles * tile_bytes,
+            "RJ_SINK_DRAM_READ_WORK_ITEMS": expected_sink_reads,
+            "RJ_SINK_DRAM_READ_BYTES": expected_sink_reads * tile_bytes,
+            "RJ_OUTPUT_WRITE_WORK_ITEMS": q_work_items,
+            "RJ_OUTPUT_WRITE_TILES": q_work_items * q_chunk_tiles * head_dim_tiles,
+            "RJ_FINAL_NORMALIZE_WORK_ITEMS": q_work_items,
+            "RJ_SINK_FOLD_WORK_ITEMS": q_work_items,
+            "RJ_ACC_SAVE_WORK_ITEMS": 0,
+            "RJ_ACC_SAVE_BYTES": 0,
+            "RJ_ACC_RESTORE_WORK_ITEMS": 0,
+            "RJ_ACC_RESTORE_BYTES": 0,
+        }
+        assert {name: totals.get(name) for name in expected} == expected
+
+        # The union of K chunks needed by each Q chunk is an exact token-level oracle for
+        # grouped-GQA reader traffic. Ratio-8 must read the same bytes as one Q head: once
+        # per (KV head, Q chunk, K chunk), not once per Q head.
+        #
+        # Same-core retention balances the group-major stream over every SDPA core. A core
+        # boundary can split a ratio-8 group, so each resulting segment performs one K/V
+        # read. Mirror the host partition exactly and count those segments for every local
+        # Q chunk instead of assuming one whole group per core.
+        retained_segments_per_local_q_chunk = None
+        if requested_same_core:
+            local_q_work = BATCH_SIZE * cfg.global_q_heads * local_q_chunks
+            active_cores = min(mesh_config.sdpa_cores, local_q_work)
+            base_work, extra_work = divmod(local_q_work, active_cores)
+            range_starts = []
+            next_work = 0
+            for core in range(active_cores):
+                range_starts.append(next_work)
+                next_work += base_work + (core < extra_work)
+            assert next_work == local_q_work
+            retained_segments_per_local_q_chunk = []
+            for local_q_chunk in range(local_q_chunks):
+                group_start = local_q_chunk * gqa_ratio
+                group_end = group_start + gqa_ratio
+                retained_segments_per_local_q_chunk.append(
+                    1 + sum(group_start < start < group_end for start in range_starts[1:])
+                )
+
+        expected_k_chunk_reads = 0
+        for q_start in range(0, seq_len, q_chunk):
+            q_end = min(q_start + q_chunk, seq_len) - 1
+            window_start = max(0, q_start - cfg.sliding_window_size + 1)
+            chunks_for_q = q_end // k_chunk - window_start // k_chunk + 1
+            # Same-core retention recycles the double-buffered K0/K1 and V0/V1 slots only
+            # when a Q window has exactly two chunks.  Boundary windows with another count
+            # deliberately use independent reads so the fixed CB write pointer cannot alias
+            # the wrong retained chunk.
+            if force_independent or (requested_same_core and chunks_for_q != 2):
+                reuse_factor = gqa_ratio
+            elif requested_same_core:
+                local_q_chunk = (q_start // q_chunk) % local_q_chunks
+                reuse_factor = retained_segments_per_local_q_chunk[local_q_chunk]
+            else:
+                reuse_factor = 1
+            expected_k_chunk_reads += chunks_for_q * reuse_factor
+        reader_reuse_factor = (
+            "balanced_same_core_two_chunk" if requested_same_core else gqa_ratio if force_independent else 1
+        )
+        expected_k_chunk_reads *= BATCH_SIZE * cfg.global_kv_heads
+        expected_k_or_v_bytes = expected_k_chunk_reads * k_chunk * cfg.head_dim * 2
+        for tensor_name in ("K", "V"):
+            local_bytes = totals.get(f"RJ_LOCAL_{tensor_name}_DRAM_READ_BYTES", 0)
+            halo_bytes = totals.get(f"RJ_HALO_{tensor_name}_DRAM_READ_BYTES", 0)
+            assert local_bytes + halo_bytes == expected_k_or_v_bytes
+
+        halo_tokens = math.ceil((cfg.sliding_window_size - 1) / k_chunk) * k_chunk
+        expected_halo_payload_bytes = 2 * (mesh_config.sp_size - 1) * halo_tokens * cfg.head_dim * 2 * 2  # K and V
+        max_halo_payload_bytes_per_chip = 2 * halo_tokens * cfg.head_dim * 2 * 2
+        assert totals.get("RJ_GATHER_LOCAL_DRAM_BYTES") == expected_halo_payload_bytes
+        assert totals.get("RJ_GATHER_FORWARD_DRAM_BYTES") == 0
+        assert totals.get("RJ_GATHER_FABRIC_BYTES") == expected_halo_payload_bytes
+        assert all(
+            chip_totals.get("RJ_GATHER_LOCAL_DRAM_BYTES", 0) <= max_halo_payload_bytes_per_chip
+            for chip_totals in per_chip_totals.values()
+        )
+        required_phases = {
+            "RJ_GATHER_READER",
+            "RJ_GATHER_WRITER",
+            "RJ_SDPA_READER",
+            "RJ_SDPA_COMPUTE",
+            "RJ_SDPA_WRITER",
+        }
+        assert required_phases <= phase_durations.keys()
+        assert all(duration > 0 for phase in required_phases for duration in phase_durations[phase])
+        chip_freq_mhz = float(all_lines[0].split("CHIP_FREQ[MHz]:", 1)[1].split(",", 1)[0].strip())
+        phase_max_ns = {
+            phase: round(max(phase_durations[phase]) * 1000 / chip_freq_mhz) for phase in sorted(required_phases)
+        }
+        gqa_receiver_delivery_wait_max_cycles = max(
+            (values.get("RJ_GQA_RECEIVER_WAIT_CYCLES", 0) for values in per_core_values.values()), default=0
+        )
+        gqa_injector_sync_wait_max_cycles = max(
+            (values.get("RJ_GQA_INJECTOR_WAIT_CYCLES", 0) for values in per_core_values.values()), default=0
+        )
+        gqa_receiver_delivery_wait_max_ns = round(gqa_receiver_delivery_wait_max_cycles * 1000 / chip_freq_mhz)
+        gqa_injector_sync_wait_max_ns = round(gqa_injector_sync_wait_max_cycles * 1000 / chip_freq_mhz)
+        if force_independent or requested_same_core:
+            assert gqa_receiver_delivery_wait_max_cycles == 0
+            assert gqa_injector_sync_wait_max_cycles == 0
+        else:
+            assert gqa_receiver_delivery_wait_max_cycles > 0
+            assert gqa_injector_sync_wait_max_cycles > 0
+        logger.info(
+            f"GPT-OSS compact sliding traffic counters "
+            f"({'same-core retained' if requested_same_core else 'independent' if force_independent else 'grouped'}): "
+            f"totals={totals}, reader_reuse_factor={reader_reuse_factor}, "
+            f"expected_k_chunk_reads={expected_k_chunk_reads}, "
+            f"expected_halo_payload_bytes={expected_halo_payload_bytes}, phase_max_ns={phase_max_ns}, "
+            f"gqa_receiver_delivery_wait_max_cycles={gqa_receiver_delivery_wait_max_cycles}, "
+            f"gqa_receiver_delivery_wait_max_ns={gqa_receiver_delivery_wait_max_ns}, "
+            f"gqa_injector_sync_wait_max_cycles={gqa_injector_sync_wait_max_cycles}, "
+            f"gqa_injector_sync_wait_max_ns={gqa_injector_sync_wait_max_ns}"
+        )
+    finally:
+        if case is not None:
+            close_ring_joint_sdpa_runtime(case.runtime)
+        GPT_OSS_RING_SINK_CONFIG = original_cfg
+
+
+def test_ring_joint_attention_sink_gpt_oss_accuracy():
+    """Sample first/boundary/middle/last rows at 128K without composing the full distributed output."""
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    q_chunk, k_chunk = gpt_oss_tp8_sp4_best_chunks()
+    coarse = cfg.production_seq_len // (2 * cfg.sp_size)
+    positions = (
+        0,
+        cfg.sliding_window_size - 1,
+        cfg.sliding_window_size,
+        q_chunk,
+        coarse - 1,
+        coarse,
+        coarse + cfg.sliding_window_size - 1,
+        cfg.production_seq_len // 2,
+        cfg.production_seq_len - 1,
+    )
+    case = prepare_gpt_oss_ring_sink_case(
+        mesh_config, cfg.production_seq_len, is_balanced=True, reference_positions=positions
+    )
+    try:
+        tt_out = case.run(q_chunk, k_chunk)
+        actual = collect_gpt_oss_sampled_rows(case, tt_out)
+        expected = torch_gpt_oss_attention_sink_sampled_rows(case)
+        assert torch.isfinite(actual).all()
+        assert_pcc_rmse(expected, actual, 0.99, 0.03, "GPT-OSS 128K attention-sink sampled output")
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
+
+
+def test_ring_joint_attention_sink_gpt_oss_determinism():
+    """Compare three 128K outputs with the existing on-device mismatch reduction."""
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    q_chunk, k_chunk = gpt_oss_tp8_sp4_best_chunks()
+    case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+    try:
+        reference = case.run(q_chunk, k_chunk)
+        mismatch_marker = None
+        for _ in range(2):
+            actual = case.run(q_chunk, k_chunk)
+            mismatch_marker = merge_device_mismatch_markers(
+                mismatch_marker, device_tensors_mismatch_marker(reference, actual)
+            )
+        assert mismatch_marker is not None
+        assert not device_mismatch_marker_is_set(
+            mismatch_marker
+        ), "GPT-OSS TP8/SP4 attention-sink output differed across three production-shape invocations"
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
+
+
+def test_ring_joint_attention_sink_gpt_oss_program_cache_repatches_sink(expect_error):
+    """A same-spec sink at a new DRAM address must hit the program cache and affect sampled output."""
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    positions = (0, cfg.compact_seq_len // 2, cfg.compact_seq_len - 1)
+    case = prepare_gpt_oss_ring_sink_case(
+        mesh_config, cfg.compact_seq_len, is_balanced=True, reference_positions=positions
+    )
+    mesh_device = case.runtime.mesh_device
+    mesh_device.enable_program_cache()
+    mesh_device.clear_program_cache()
+    try:
+        q_chunk, k_chunk = 64, 128
+        sink_dims = [1, None]
+        bad_sink = ttnn.from_torch(
+            torch.zeros(1, cfg.global_q_heads - cfg.tp_size, 1, 1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=sink_dims),
+        )
+        with expect_error(RuntimeError, "Attention sink local num_heads must match Q"):
+            case.run(q_chunk, k_chunk, sink_tensor=bad_sink)
+
+        out_a = case.run(q_chunk, k_chunk)
+        actual_a = collect_gpt_oss_sampled_rows(case, out_a)
+        entries_after_a = mesh_device.num_program_cache_entries()
+        assert entries_after_a > 0
+
+        scale = 1.0 / math.sqrt(cfg.head_dim)
+        operator_sink_b = torch.full((1, cfg.global_q_heads, 1, 1), -12.0 / scale)
+        tt_sink_b = ttnn.from_torch(
+            operator_sink_b,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=sink_dims),
+        )
+        out_b = case.run(q_chunk, k_chunk, sink_tensor=tt_sink_b)
+        actual_b = collect_gpt_oss_sampled_rows(case, out_b)
+        assert mesh_device.num_program_cache_entries() == entries_after_a
+
+        expected_a = torch_gpt_oss_attention_sink_sampled_rows(case)
+        original_sink = case.operator_sink
+        case.operator_sink = operator_sink_b
+        expected_b = torch_gpt_oss_attention_sink_sampled_rows(case)
+        case.operator_sink = original_sink
+        assert_pcc_rmse(expected_a, actual_a, 0.99, 0.03, "cached sink A")
+        assert_pcc_rmse(expected_b, actual_b, 0.99, 0.03, "cached sink B")
+        assert not torch.equal(actual_a, actual_b), "Changing only the sink must change the output"
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime, clear_program_cache=True)
+
+
+@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
+@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+def test_ring_joint_attention_sink_gpt_oss_dense_baseline_perf():
+    """Measure the exact production shape with the pre-halo dense collective on the same checkout."""
+    if os.environ.get("TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK") != "1":
+        pytest.skip("Select this calibration path with TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK=1")
+
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    q_chunk, k_chunk = gpt_oss_tp8_sp4_best_chunks()
+    case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+    try:
+        case.run(q_chunk, k_chunk)
+        ttnn.synchronize_device(case.runtime.mesh_device)
+        samples = [
+            profile_ring_joint_runtime_duration_ns(
+                case.runtime.mesh_device, lambda: case.run(q_chunk, k_chunk, attention_sink=True)
+            )[0]
+            for _ in range(10)
+        ]
+        summary = summarize_duration_samples(samples)
+        logger.info(
+            f"GPT-OSS TP8/SP4 dense fallback q={q_chunk}, k={k_chunk}: "
+            f"median={summary['median'] / 1e6:.3f} ms, min={summary['min'] / 1e6:.3f} ms, "
+            f"max={summary['max'] / 1e6:.3f} ms, p95={summary['p95'] / 1e6:.3f} ms, samples_ns={samples}"
+        )
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
+
+
+@skip_with_llk_assert("No need to verify LLK asserts for profiler calibration.")
+def test_ring_joint_attention_sink_gpt_oss_phase_breakdown():
+    """Record production transport/reader/compute/writer phases and enforce the halo-duration gate."""
+    if os.environ.get("TT_RING_JOINT_FORCE_SLIDING_DENSE_FALLBACK") == "1":
+        pytest.skip("Production phase breakdown measures the selected compact-halo specialization")
+    if os.environ.get("TT_RING_JOINT_FORCE_SLIDING_GQA_INDEPENDENT") == "1":
+        pytest.skip("Production phase breakdown measures the selected retained-GQA specialization")
+
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    q_chunk, k_chunk = gpt_oss_tp8_sp4_best_chunks()
+    local_q_chunks = cfg.production_seq_len // mesh_config.sp_size // q_chunk
+    local_kv_heads = cfg.global_kv_heads // mesh_config.tp_size
+    assert BATCH_SIZE * local_kv_heads * local_q_chunks >= mesh_config.sdpa_cores
+
+    case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+    try:
+        case.run(q_chunk, k_chunk)
+        phase_max_ns, counter_maxima, counter_max_ns = capture_ring_joint_phase_profile(
+            case.runtime.mesh_device, lambda: case.run(q_chunk, k_chunk)
+        )
+        halo_transport_ns = max(phase_max_ns["RJ_GATHER_READER"], phase_max_ns["RJ_GATHER_WRITER"])
+        assert (
+            halo_transport_ns <= 250_000
+        ), f"Compact halo transport {halo_transport_ns / 1e6:.3f} ms exceeds the 0.250 ms production gate"
+        # Every legal production chunk candidate has enough groups to select retained same-core
+        # scheduling, so the selected path must not pay multicast receiver/injector waits.
+        assert counter_maxima.get("RJ_GQA_RECEIVER_WAIT_CYCLES", 0) == 0
+        assert counter_maxima.get("RJ_GQA_INJECTOR_WAIT_CYCLES", 0) == 0
+        logger.info(
+            f"GPT-OSS TP8/SP4 phase breakdown q={q_chunk}, k={k_chunk}: "
+            f"phase_max_ns={phase_max_ns}, halo_transport_ns={halo_transport_ns}, "
+            f"counter_max_cycles={counter_maxima}, counter_max_ns={counter_max_ns}"
+        )
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
+
+
+@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
+@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+def test_ring_joint_attention_sink_gpt_oss_perf():
+    """Gate the sweep winner and report sink cost plus window-valid matmul utilization."""
+    mesh_config = gpt_oss_tp8_sp4_mesh_config()
+    cfg = GPT_OSS_RING_SINK_CONFIG
+    q_chunk, k_chunk = gpt_oss_tp8_sp4_best_chunks()
+    expected_duration_ns = GPT_OSS_TP8_SP4_EXPECTED_SINK_DURATION_NS
+    if expected_duration_ns is None and os.environ.get("GPT_OSS_TP8_SP4_EXPECTED_SINK_DURATION_NS"):
+        expected_duration_ns = int(os.environ["GPT_OSS_TP8_SP4_EXPECTED_SINK_DURATION_NS"])
+    if expected_duration_ns is None:
+        pytest.skip("Calibrate and commit GPT_OSS_TP8_SP4_EXPECTED_SINK_DURATION_NS with the selected chunks")
+    expected_p95_ns = GPT_OSS_TP8_SP4_EXPECTED_SINK_P95_NS
+    if expected_p95_ns is None and os.environ.get("GPT_OSS_TP8_SP4_EXPECTED_SINK_P95_NS"):
+        expected_p95_ns = int(os.environ["GPT_OSS_TP8_SP4_EXPECTED_SINK_P95_NS"])
+    if expected_p95_ns is None:
+        pytest.skip("Calibrate and commit GPT_OSS_TP8_SP4_EXPECTED_SINK_P95_NS with the selected chunks")
+
+    case = prepare_gpt_oss_ring_sink_case(mesh_config, cfg.production_seq_len, is_balanced=True)
+    try:
+        samples = {}
+        summaries = {}
+        for sink_enabled in (False, True):
+            case.run(q_chunk, k_chunk, attention_sink=sink_enabled)
+            ttnn.synchronize_device(case.runtime.mesh_device)
+            samples[sink_enabled] = [
+                profile_ring_joint_runtime_duration_ns(
+                    case.runtime.mesh_device,
+                    lambda enabled=sink_enabled: case.run(q_chunk, k_chunk, attention_sink=enabled),
+                )[0]
+                for _ in range(10)
+            ]
+            summaries[sink_enabled] = summarize_duration_samples(samples[sink_enabled])
+        disabled_ns = summaries[False]["median"]
+        enabled_ns = summaries[True]["median"]
+        heads_per_device = cfg.global_q_heads // mesh_config.tp_size
+        grid_cols, grid_rows = case.runtime.sdpa_compute_grid
+        available_cores = grid_cols * grid_rows
+        q_chunks_per_head = math.ceil((cfg.production_seq_len // mesh_config.sp_size) / q_chunk)
+        active_cores = heads_per_device * min(available_cores // heads_per_device, q_chunks_per_head)
+        valid_pair_flops = (
+            2
+            * (cfg.production_seq_len // mesh_config.sp_size)
+            * cfg.sliding_window_size
+            * (cfg.head_dim + cfg.head_dim)
+            * heads_per_device
+        )
+        constants = ARCH_CONSTANTS["blackhole"]
+        theoretical_flops = (
+            active_cores * (enabled_ns * constants["clock_ghz"]) * constants["mm_flops_per_cycle_per_core"]
+        )
+        utilization = 100 * valid_pair_flops / theoretical_flops
+        lower = expected_duration_ns * 0.95
+        upper = expected_duration_ns * 1.05
+        logger.info(
+            f"GPT-OSS TP8/SP4 q={q_chunk}, k={k_chunk}: "
+            f"sink-disabled median/min/max/p95="
+            f"{summaries[False]['median'] / 1e6:.3f}/{summaries[False]['min'] / 1e6:.3f}/"
+            f"{summaries[False]['max'] / 1e6:.3f}/{summaries[False]['p95'] / 1e6:.3f} ms, "
+            f"sink-enabled median/min/max/p95="
+            f"{summaries[True]['median'] / 1e6:.3f}/{summaries[True]['min'] / 1e6:.3f}/"
+            f"{summaries[True]['max'] / 1e6:.3f}/{summaries[True]['p95'] / 1e6:.3f} ms, "
+            f"active_cores={active_cores}, window_math_util={utilization:.2f}%, samples={samples}"
+        )
+        assert lower <= enabled_ns <= upper
+        assert summaries[True]["p95"] <= expected_p95_ns * 1.10
+        assert enabled_ns <= disabled_ns * 1.10, "Attention sink adds more than 10% to production SDPA duration"
+    finally:
+        close_ring_joint_sdpa_runtime(case.runtime)
 
 
 # ============================================================================
